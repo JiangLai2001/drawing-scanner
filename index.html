@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#f3f5f3">
   <title>图纸扫描工作台</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="./style.css">
   <script type="module" src="./app.js"></script>
 </head>
@@ -13,8 +14,8 @@
     <div class="topbar-inner">
       <div class="brand"><span class="brand-icon" aria-hidden="true">⌗</span><span>图纸<span class="brand-accent">工作台</span></span></div>
       <nav aria-label="工作台">
-        <button id="scan-tab" class="tab active" type="button" aria-current="page">扫描</button>
-        <button id="history-tab" class="tab" type="button">图纸记录</button>
+        <button id="scan-tab" class="tab active" type="button" aria-current="page" disabled>扫描</button>
+        <button id="history-tab" class="tab" type="button" disabled>图纸记录</button>
       </nav>
     </div>
   </header>
@@ -37,9 +38,9 @@
             <div id="stage-message" class="stage-message" hidden></div>
           </div>
           <div class="scanner-controls" id="idle-controls">
-            <button id="start-camera" type="button" class="primary">打开相机</button>
-            <button id="choose-photo" class="button" type="button">导入照片</button>
-            <button id="sample" type="button" class="text-button">试试样图</button>
+            <button id="start-camera" type="button" class="primary" disabled>打开相机</button>
+            <button id="choose-photo" class="button" type="button" disabled>导入照片</button>
+            <button id="sample" type="button" class="text-button" disabled>试试样图</button>
           </div>
           <div class="scanner-controls" id="live-controls" hidden>
             <button id="snap" class="primary" type="button">拍照</button>

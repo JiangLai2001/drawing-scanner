@@ -565,3 +565,4 @@ if (browserStore) {
 }
 setInterval(refreshVisibleRecords, 2400);
 renderStage();
+for (const id of ['scan-tab', 'history-tab', 'start-camera', 'choose-photo', 'sample']) $(id).disabled = false;
