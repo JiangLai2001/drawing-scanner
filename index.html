@@ -1,98 +1,27 @@
 <!doctype html>
-<html lang="zh-CN" data-storage="browser">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#f3f5f3">
-  <title>图纸扫描工作台</title>
-  <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="./style.css">
-  <script type="module" src="./app.js"></script>
-</head>
-<body>
-  <header class="topbar">
-    <div class="topbar-inner">
-      <div class="brand"><span class="brand-icon" aria-hidden="true">⌗</span><span>图纸<span class="brand-accent">工作台</span></span></div>
-      <nav aria-label="工作台">
-        <button id="scan-tab" class="tab active" type="button" aria-current="page" disabled>扫描</button>
-        <button id="history-tab" class="tab" type="button" disabled>图纸记录</button>
-      </nav>
-    </div>
-  </header>
-  <main>
-    <section id="capture-view" aria-labelledby="scan-heading">
-      <div class="page-head">
-        <div><h1 id="scan-heading">扫描图纸</h1><p>将图纸平放，让纸张的四个角进入取景画面。</p></div>
-        <label class="switch"><input type="checkbox" id="auto-shutter"><span>自动拍照</span></label>
-      </div>
-      <div class="workbench">
-        <section class="scanner" aria-label="扫描取景">
-          <div class="stage" id="stage">
-            <video id="video" playsinline muted hidden></video>
-            <canvas id="photo" hidden></canvas>
-            <canvas id="overlay" hidden></canvas>
-            <div id="placeholder" class="placeholder" aria-hidden="true">
-              <div class="focus-mark"><span></span><span></span><span></span><span></span><b>+</b></div>
-              <p>相机取景区</p>
-            </div>
-            <div id="stage-message" class="stage-message" hidden></div>
-          </div>
-          <div class="scanner-controls" id="idle-controls">
-            <button id="start-camera" type="button" class="primary" disabled>打开相机</button>
-            <button id="choose-photo" class="button" type="button" disabled>导入照片</button>
-            <button id="sample" type="button" class="text-button" disabled>试试样图</button>
-          </div>
-          <div class="scanner-controls" id="live-controls" hidden>
-            <button id="snap" class="primary" type="button">拍照</button>
-            <button id="stop-camera" type="button" class="button">关闭相机</button>
-          </div>
-          <div class="scanner-controls" id="edit-controls" hidden>
-            <button id="save-page" type="button" class="primary">保存扫描件</button>
-            <button id="toggle-preview" type="button" class="button">预览扫描件</button>
-            <button id="rotate-page" type="button" class="button">旋转 90°</button>
-            <button id="discard" type="button" class="text-button">取消</button>
-          </div>
-          <fieldset id="scan-filters" class="filters" hidden>
-            <legend>扫描滤镜</legend>
-            <label><input type="radio" name="filter" value="bw" checked><span>黑白</span></label>
-            <label><input type="radio" name="filter" value="detail"><span>高清增强</span></label>
-            <label><input type="radio" name="filter" value="enhance"><span>去阴影</span></label>
-            <label><input type="radio" name="filter" value="gray"><span>灰度</span></label>
-            <label><input type="radio" name="filter" value="color"><span>原色</span></label>
-          </fieldset>
-          <input id="import-file" type="file" accept="image/*" hidden>
-          <p id="notice" class="notice" role="status" aria-live="polite"></p>
-        </section>
-        <aside class="queue" aria-labelledby="batch-heading">
-          <div class="queue-head"><h2 id="batch-heading">本次扫描</h2><span id="batch-count">0 张</span></div>
-          <div id="batch-list" class="batch-list"></div>
-          <div id="batch-empty" class="batch-empty"><span aria-hidden="true">▤</span><p>拍摄后，扫描件会出现在这里。</p></div>
-          <div class="batch-actions" id="batch-actions" hidden><button id="batch-pdf" type="button" class="button">下载本批 PDF</button></div>
-        </aside>
-      </div>
-    </section>
-    <section id="history-view" aria-labelledby="history-heading" hidden>
-      <div class="page-head"><div><h1 id="history-heading">图纸记录</h1><p id="records-caption">查看扫描件、识别结果和图纸编号。</p></div></div>
-      <div id="history-list" class="history-list"></div>
-      <p id="history-message" class="notice" role="status"></p>
-    </section>
-  </main>
-  <dialog id="record-dialog">
-    <form method="dialog" class="dialog-head"><h2>图纸详情</h2><button class="button" type="submit">关闭</button></form>
-    <img id="record-image" alt="图纸扫描件">
-    <div class="detail-links">
-      <button id="record-edit" class="button" type="button">调整扫描件</button>
-      <a id="record-download" download>下载图片</a>
-      <button id="record-pdf" class="text-button" type="button">下载 PDF</button>
-      <a id="record-original" target="_blank" rel="noopener">查看原图</a>
-    </div>
-    <form id="rename-form" class="record-form">
-      <label for="record-name">图纸名称</label>
-      <div class="rename"><input id="record-name" maxlength="120" required><button class="primary" type="submit">保存名称</button></div>
-      <dl><dt>图纸编号</dt><dd id="record-number"></dd><dt>识别状态</dt><dd id="record-status"></dd></dl>
-      <label for="record-ocr">标题栏识别文字</label><textarea id="record-ocr" rows="3" readonly></textarea>
-      <p id="record-message" class="notice" role="status"></p>
-    </form>
-  </dialog>
-</body>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>OCS · Open CamScanner</title>
+    <meta
+      name="description"
+      content="开源、纯前端的文档扫描：自动裁边、透视校正、智能高清增强，并导出为 PDF。"
+    />
+    <!-- 必须用 %BASE_URL%，否则部署到 /<repo>/ 子路径后图标 404 -->
+    <link rel="icon" href="%BASE_URL%favicon.svg" />
+    <script>
+      // 首帧前恢复主题，避免闪烁
+      try {
+        var t = localStorage.getItem('ocs:theme')
+        if (t === 'dark' || (!t && matchMedia('(prefers-color-scheme: dark)').matches)) {
+          document.documentElement.classList.add('dark')
+        }
+      } catch (e) {}
+    </script>
+  </head>
+  <body class="min-h-screen bg-background text-foreground antialiased">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
 </html>

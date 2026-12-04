@@ -1,0 +1,71 @@
+name: Deploy to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      # pnpm 的版本号从 package.json.packageManager 里读不到（项目没写该字段），必须显式传
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      # vp 就写在 devDependencies 里：先装依赖，再用 npx vp 跑后续命令
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check
+        run: npx vp check
+
+      - name: Test
+        run: npx vp test
+
+      # base 只在这里注入，代码里不做推断：
+      #   项目页：变量未设置 → 默认 /<repo>/
+      #   自定义域 / 用户页：把仓库变量 PAGES_BASE_PATH 设为 /
+      - name: Build
+        run: npx vp build
+        env:
+          PAGES_BASE_PATH: ${{ vars.PAGES_BASE_PATH || format('/{0}/', github.event.repository.name) }}
+
+      - name: Disable Jekyll
+        run: touch dist/.nojekyll
+
+      # Pages 未开通时本步骤会失败并给出地址；也可以直接去 Settings → Pages 把 Source 选为 GitHub Actions
+      - uses: actions/configure-pages@v6.0.0
+
+      - uses: actions/upload-pages-artifact@v5.0.0
+        with:
+          path: dist
+          # v4+ 默认排除点文件；不加这行 .nojekyll 进不了 artifact
+          include-hidden-files: true
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5.0.1
