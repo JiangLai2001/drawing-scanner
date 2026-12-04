@@ -1,5 +1,6 @@
 import {distance, validQuad} from './vision.js';
 import {filterNames} from './scan-effects.js';
+import {detectWithModel} from './page-model.js';
 
 const $ = id => document.getElementById(id);
 const video = $('video');
@@ -126,8 +127,10 @@ function renderStage() {
     }
   }
   if (editing) {
-    stageLabel(editor.detecting ? '正在查找纸张边框' : editor.rendering ? '正在生成预览' :
-      editor.preview ? filterNames[editor.filter] + '扫描预览' : '拖动四角可以微调裁剪范围', Boolean(editor.preview));
+    stageLabel(editor.detecting ? '正在精裁纸张边框' : editor.rendering ? '正在生成预览' :
+      editor.preview ? filterNames[editor.filter] + '扫描预览' :
+      editor.model && !editor.adjusted ? '模型已找到边框，可拖动四角微调' : '拖动四角可以微调裁剪范围',
+    Boolean(editor.preview || editor.model && !editor.adjusted));
   } else if (autoHold && $('auto-shutter').checked) {
     stageLabel('已拍摄，请换下一张');
   } else if (track?.stable) {
@@ -241,9 +244,12 @@ function stopCamera() {
   renderStage();
 }
 
-async function bestCorners(source) {
+async function preciseCorners(source) {
+  const model = await detectWithModel(source);
+  if (model) return {corners: model.corners, model: true};
   const small = resizedCanvas(source, 550);
-  return (await runVision('detect', small.getContext('2d').getImageData(0, 0, small.width, small.height)))?.corners;
+  const result = await runVision('detect', imagePixels(small));
+  return {corners: result?.corners, model: false};
 }
 
 function capture() {
@@ -265,19 +271,24 @@ async function editPhoto(source, corners, record = null) {
   const generation = ++editGeneration;
   cancelAnimationFrame(animation);
   mode = 'edit';
+  const reuseSavedCrop = Boolean(record && corners);
   editor = {source, record, corners: corners || defaultCorners(), filter: record?.settings?.filter || 'bw',
-    turns: record?.settings?.turns || 0, preview: null, detecting: !corners};
+    turns: record?.settings?.turns || 0, preview: null, detecting: !reuseSavedCrop};
   $('save-page').textContent = record ? '更新扫描件' : '保存扫描件';
   $('toggle-preview').textContent = '预览扫描件';
   $('scan-filters').querySelector('input[value="' + editor.filter + '"]').checked = true;
-  setEditBusy(!corners);
+  setEditBusy(!reuseSavedCrop);
   renderStage();
-  if (corners) return;
+  if (reuseSavedCrop) return;
   try {
-    const detected = await bestCorners(source);
+    const detected = await preciseCorners(source);
     if (generation !== editGeneration || editor.adjusted) return;
-    if (detected) editor.corners = detected;
-    else setNotice('未找到完整纸张轮廓，请拖动四角确认裁剪范围。');
+    if (detected.corners) {
+      editor.corners = detected.corners;
+      editor.model = detected.model;
+    } else if (!corners) {
+      setNotice('未找到完整纸张轮廓，请拖动四角确认裁剪范围。');
+    }
   } catch (error) {
     setNotice(error.message);
   } finally {
@@ -378,9 +389,10 @@ async function queuePage(source, settings, {refine = false} = {}) {
   uploadCount++;
   try {
     if (refine) {
-      const refined = await bestCorners(source);
-      if (refined && Math.max(...refined.map((point, index) => distance(point, settings.corners[index]))) < .07) {
-        settings = {...settings, corners: refined};
+      const detected = await preciseCorners(source);
+      const isNearPreview = detected.corners && Math.max(...detected.corners.map((point, index) => distance(point, settings.corners[index]))) < .07;
+      if (detected.model || isNearPreview) {
+        settings = {...settings, corners: detected.corners};
       }
     }
     const outputs = await imageOutputs(source, settings);

@@ -289,35 +289,3 @@ export function straighten(image, corners, maxSide = 2400) {
   }
   return {width, height, data};
 }
-
-export function blackAndWhite({width, height, data}) {
-  const channels = new Uint8Array(width * height);
-  const step = width + 1;
-  const integral = new Uint32Array(step * (height + 1));
-  for (let y = 0; y < height; y++) {
-    let total = 0;
-    for (let x = 0; x < width; x++) {
-      const p = y * width + x, i = p * 4, slot = (y + 1) * step + x + 1;
-      const gray = Math.round(.299 * data[i] + .587 * data[i + 1] + .114 * data[i + 2]);
-      channels[p] = gray;
-      total += gray;
-      integral[slot] = integral[slot - step] + total;
-    }
-  }
-  const output = new Uint8ClampedArray(data.length);
-  const radius = Math.max(8, Math.round(Math.min(width, height) * .024));
-  for (let y = 0; y < height; y++) {
-    const top = Math.max(0, y - radius), bottom = Math.min(height, y + radius + 1);
-    for (let x = 0; x < width; x++) {
-      const left = Math.max(0, x - radius), right = Math.min(width, x + radius + 1);
-      const sum = integral[bottom * step + right] - integral[top * step + right] -
-        integral[bottom * step + left] + integral[top * step + left];
-      const mean = sum / ((right - left) * (bottom - top));
-      const p = y * width + x, i = p * 4;
-      const threshold = clamp(mean - 12, 50, 224);
-      output[i] = output[i + 1] = output[i + 2] = channels[p] < threshold ? 0 : 255;
-      output[i + 3] = 255;
-    }
-  }
-  return {width, height, data: output};
-}
