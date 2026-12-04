@@ -1,4 +1,5 @@
 import {distance, validQuad} from './vision.js';
+import {filterNames} from './scan-effects.js';
 
 const $ = id => document.getElementById(id);
 const video = $('video');
@@ -14,6 +15,7 @@ let stream, animation, framePending = false, lastFrame = 0;
 let mode = 'idle', track = null, editor = null, dragging = null;
 let cameraGeneration = 0, editGeneration = 0;
 let uploadCount = 0, autoHold = null, batchRecords = [], allRecords = [];
+let openedRecord = null;
 const batch = Array.from(crypto.getRandomValues(new Uint8Array(12)), byte => byte.toString(16).padStart(2, '0')).join('');
 const frame = document.createElement('canvas');
 const frameContext = frame.getContext('2d', {willReadFrequently: true});
@@ -81,7 +83,8 @@ function renderStage() {
   $('idle-controls').hidden = mode !== 'idle';
   $('live-controls').hidden = !live;
   $('edit-controls').hidden = !editing;
-  overlay.classList.toggle('adjustable', editing && !editor.preview);
+  $('scan-filters').hidden = !editing;
+  overlay.classList.toggle('adjustable', editing && !editor.preview && !editor.rendering);
   if (!live && !editing) {
     stageLabel('');
     return;
@@ -123,8 +126,8 @@ function renderStage() {
     }
   }
   if (editing) {
-    stageLabel(editor.detecting ? '正在查找纸张边框' :
-      editor.preview ? '黑白扫描预览' : '拖动四角可以微调裁剪范围', Boolean(editor.preview));
+    stageLabel(editor.detecting ? '正在查找纸张边框' : editor.rendering ? '正在生成预览' :
+      editor.preview ? filterNames[editor.filter] + '扫描预览' : '拖动四角可以微调裁剪范围', Boolean(editor.preview));
   } else if (autoHold && $('auto-shutter').checked) {
     stageLabel('已拍摄，请换下一张');
   } else if (track?.stable) {
@@ -249,7 +252,7 @@ function capture() {
     const corners = track?.corners;
     if (track?.signature) autoHold = {signature: track.signature, missingSince: null};
     if (corners && track.stable) {
-      queuePage(source, corners);
+      queuePage(source, {corners, turns: 0, filter: 'bw'}, {refine: true});
     } else {
       editPhoto(source, corners);
     }
@@ -258,14 +261,16 @@ function capture() {
   }
 }
 
-async function editPhoto(source, corners) {
+async function editPhoto(source, corners, record = null) {
   const generation = ++editGeneration;
   cancelAnimationFrame(animation);
   mode = 'edit';
-  editor = {source, corners: corners || defaultCorners(), preview: null, detecting: !corners};
-  $('save-page').disabled = !corners;
-  $('toggle-preview').disabled = !corners;
-  $('toggle-preview').textContent = '黑白预览';
+  editor = {source, record, corners: corners || defaultCorners(), filter: record?.settings?.filter || 'bw',
+    turns: record?.settings?.turns || 0, preview: null, detecting: !corners};
+  $('save-page').textContent = record ? '更新扫描件' : '保存扫描件';
+  $('toggle-preview').textContent = '预览扫描件';
+  $('scan-filters').querySelector('input[value="' + editor.filter + '"]').checked = true;
+  setEditBusy(!corners);
   renderStage();
   if (corners) return;
   try {
@@ -278,11 +283,14 @@ async function editPhoto(source, corners) {
   } finally {
     if (generation === editGeneration) {
       editor.detecting = false;
-      $('save-page').disabled = false;
-      $('toggle-preview').disabled = false;
+      setEditBusy(false);
       renderStage();
     }
   }
+}
+
+function setEditBusy(busy) {
+  for (const id of ['save-page', 'toggle-preview', 'rotate-page', 'scan-filters']) $(id).disabled = busy;
 }
 
 function finishEditing() {
@@ -300,26 +308,37 @@ function imagePixels(canvas) {
 }
 
 async function togglePreview() {
-  const button = $('toggle-preview');
   if (editor.preview) {
     editor.preview = null;
-    button.textContent = '黑白预览';
+    $('toggle-preview').textContent = '预览扫描件';
     renderStage();
     return;
   }
+  await showPreview();
+}
+
+async function showPreview() {
   const current = editor;
-  button.disabled = true;
+  if (!current || current.rendering) return;
+  current.rendering = true;
+  setEditBusy(true);
+  renderStage();
   try {
     const small = resizedCanvas(current.source, 1000);
-    const {scan} = await runVision('scan', imagePixels(small), {corners: current.corners, maxSide: 1000});
+    const {scan} = await runVision('scan', imagePixels(small), {
+      corners: current.corners, filter: current.filter, turns: current.turns, maxSide: 1000
+    });
     if (editor !== current) return;
     editor.preview = drawOnCanvas(scan);
-    button.textContent = '调整裁剪';
-    renderStage();
+    $('toggle-preview').textContent = '调整裁剪';
   } catch (error) {
-    setNotice(error.message);
+    if (editor === current) setNotice(error.message);
   } finally {
-    button.disabled = false;
+    if (editor === current) {
+      current.rendering = false;
+      setEditBusy(false);
+      renderStage();
+    }
   }
 }
 
@@ -334,31 +353,40 @@ function renderBatch() {
   $('batch-count').textContent = batchRecords.length + ' 张';
   $('batch-empty').hidden = batchRecords.length !== 0;
   $('batch-list').replaceChildren(...batchRecords.map(recordCard));
+  $('batch-actions').hidden = !batchRecords.some(record => !record.local);
 }
 
-async function queuePage(source, corners) {
+async function imageOutputs(source, settings) {
+  const {corrected, scan} = await runVision('scan', imagePixels(source), settings);
+  const fixed = drawOnCanvas(corrected);
+  const title = document.createElement('canvas');
+  title.width = Math.round(fixed.width * .65);
+  title.height = Math.round(fixed.height * .36);
+  title.getContext('2d').drawImage(fixed, fixed.width - title.width, fixed.height - title.height,
+    title.width, title.height, 0, 0, title.width, title.height);
+  return {settings, scan: drawOnCanvas(scan).toDataURL('image/jpeg', .91), title: title.toDataURL('image/jpeg', .94)};
+}
+
+function sendDrawing(path, method, drawing) {
+  return api(path, {method, headers: {'Content-Type': 'application/json'}, body: JSON.stringify(drawing)});
+}
+
+async function queuePage(source, settings, {refine = false} = {}) {
   const entry = {local: true, name: '扫描件 ' + (batchRecords.length + 1), status: 'processing', scan: source.toDataURL('image/jpeg', .77)};
   batchRecords.unshift(entry);
   renderBatch();
   uploadCount++;
   try {
-    const refined = await bestCorners(source);
-    const useRefined = refined && Math.max(...refined.map((point, index) => distance(point, corners[index]))) < .07;
-    const {corrected, scan} = await runVision('scan', imagePixels(source), {
-      corners: useRefined && !corners.manual ? refined : corners
-    });
-    const scanImage = drawOnCanvas(scan);
-    entry.scan = scanImage.toDataURL('image/jpeg', .91);
-    const fixed = drawOnCanvas(corrected);
-    const title = document.createElement('canvas');
-    title.width = Math.round(fixed.width * .65);
-    title.height = Math.round(fixed.height * .36);
-    title.getContext('2d').drawImage(fixed, fixed.width - title.width, fixed.height - title.height,
-      title.width, title.height, 0, 0, title.width, title.height);
-    const drawing = {batch, original: source.toDataURL('image/jpeg', .88), scan: entry.scan, title: title.toDataURL('image/jpeg', .94)};
-    const record = browserStore ? await browserStore.addDrawing(drawing) : await api('/api/drawings', {
-      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(drawing)
-    });
+    if (refine) {
+      const refined = await bestCorners(source);
+      if (refined && Math.max(...refined.map((point, index) => distance(point, settings.corners[index]))) < .07) {
+        settings = {...settings, corners: refined};
+      }
+    }
+    const outputs = await imageOutputs(source, settings);
+    entry.scan = outputs.scan;
+    const drawing = {...outputs, batch, original: source.toDataURL('image/jpeg', .88)};
+    const record = browserStore ? await browserStore.addDrawing(drawing) : await sendDrawing('/api/drawings', 'POST', drawing);
     batchRecords = batchRecords.map(row => row === entry ? record : row);
     if (!video.hidden) stageLabel('已拍摄，可继续拍下一张', true);
     setNotice('扫描件已保存，正在识别标题栏。');
@@ -366,13 +394,41 @@ async function queuePage(source, corners) {
     entry.status = 'failed';
     entry.retry = () => {
       batchRecords = batchRecords.filter(row => row !== entry);
-      queuePage(source, corners);
+      queuePage(source, settings);
     };
     setNotice('保存失败：' + error.message + '。可点该记录重试。');
   } finally {
     uploadCount--;
     renderBatch();
     if (!$('history-view').hidden) refreshRecords();
+  }
+}
+
+async function replacePage(current, settings) {
+  setEditBusy(true);
+  $('discard').disabled = true;
+  uploadCount++;
+  try {
+    const drawing = await imageOutputs(current.source, settings);
+    const record = browserStore ? await browserStore.replaceDrawing(current.record.id, drawing) :
+      await sendDrawing('/api/drawings/' + current.record.id + '/scan', 'PUT', drawing);
+    batchRecords = batchRecords.map(row => row.id === record.id ? record : row);
+    allRecords = allRecords.map(row => row.id === record.id ? record : row);
+    renderBatch();
+    if (editor === current) {
+      finishEditing();
+      changeTab(true);
+      openRecord(record);
+      $('record-message').textContent = '扫描件已更新，正在重新识别标题栏。';
+    }
+  } catch (error) {
+    setNotice(error.message);
+  } finally {
+    if (editor === current || !editor) {
+      setEditBusy(false);
+      $('discard').disabled = false;
+    }
+    uploadCount--;
   }
 }
 
@@ -408,14 +464,15 @@ async function refreshRecords() {
     let changed = false;
     batchRecords = batchRecords.map(record => {
       const latest = byId.get(record.id);
-      if (!latest || latest.status === record.status && latest.name === record.name && latest.number === record.number) return record;
+      if (!latest || latest.status === record.status && latest.name === record.name &&
+          latest.number === record.number && latest.scan === record.scan) return record;
       changed = true;
       return latest;
     });
     if (changed) renderBatch();
     if (!$('history-view').hidden) {
       const history = $('history-list');
-      const key = JSON.stringify(allRecords.map(record => [record.id, record.name, record.status, record.number]));
+      const key = JSON.stringify(allRecords.map(record => [record.id, record.name, record.status, record.number, record.scan]));
       if (history.dataset.key !== key) {
         history.replaceChildren(...allRecords.map(recordCard));
         history.dataset.key = key;
@@ -434,17 +491,20 @@ async function refreshRecords() {
 }
 
 function fillRecordStatus(record) {
+  openedRecord = record;
   $('record-number').textContent = record.number;
   $('record-status').textContent = statuses[record.status] + (record.issue ? ' · ' + record.issue : '');
   $('record-ocr').value = record.ocr || '';
+  $('record-download').download = record.number + '.jpg';
+  if ($('record-image').getAttribute('src') !== record.scan) {
+    $('record-image').src = record.scan;
+    $('record-download').href = record.scan;
+  }
 }
 
 function openRecord(record) {
   const dialog = $('record-dialog');
   dialog.dataset.id = record.id;
-  $('record-image').src = record.scan;
-  $('record-download').href = record.scan;
-  $('record-download').download = record.number + '.jpg';
   $('record-original').href = record.original;
   $('record-name').value = record.name;
   $('record-message').textContent = '';
@@ -471,14 +531,33 @@ $('stop-camera').onclick = stopCamera;
 $('snap').onclick = capture;
 $('scan-tab').onclick = () => changeTab(false);
 $('history-tab').onclick = () => changeTab(true);
-$('discard').onclick = finishEditing;
+$('discard').onclick = () => {
+  const record = editor.record;
+  finishEditing();
+  if (record) {
+    changeTab(true);
+    openRecord(record);
+  }
+};
 $('toggle-preview').onclick = togglePreview;
+$('scan-filters').onchange = event => {
+  editor.filter = event.target.value;
+  showPreview();
+};
+$('rotate-page').onclick = () => {
+  editor.turns = (editor.turns + 1) % 4;
+  showPreview();
+};
 $('auto-shutter').onchange = renderStage;
 $('save-page').onclick = () => {
-  const {source, corners, adjusted} = editor;
-  if (adjusted) corners.manual = true;
+  const {source, corners, turns, filter, record} = editor;
+  const settings = {corners, turns, filter};
+  if (record) {
+    replacePage(editor, settings);
+    return;
+  }
   finishEditing();
-  queuePage(source, corners);
+  queuePage(source, settings);
 };
 $('import-file').onchange = async event => {
   const file = event.target.files[0];
@@ -505,6 +584,45 @@ $('sample').onclick = async () => {
     button.disabled = false;
   }
 };
+
+$('record-edit').onclick = async () => {
+  const record = openedRecord;
+  const button = $('record-edit');
+  button.disabled = true;
+  try {
+    const original = await fetch(record.original);
+    if (!original.ok) throw new Error('无法打开原图');
+    const bitmap = await createImageBitmap(await original.blob());
+    const canvas = resizedCanvas(bitmap);
+    bitmap.close();
+    if (!$('record-dialog').open || openedRecord.id !== record.id) return;
+    stopCamera();
+    $('record-dialog').close();
+    changeTab(false);
+    await editPhoto(canvas, record.settings?.corners, record);
+  } catch (error) {
+    $('record-message').textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+};
+
+async function exportDrawings(records, name, button, message) {
+  button.disabled = true;
+  try {
+    const {downloadPdf} = await import('./export-pdf.js');
+    await downloadPdf(records, name);
+  } catch (error) {
+    message.textContent = '无法导出 PDF：' + error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+$('batch-pdf').onclick = () => exportDrawings(batchRecords.filter(row => !row.local).reverse(),
+  '图纸扫描', $('batch-pdf'), $('notice'));
+$('record-pdf').onclick = () => exportDrawings([openedRecord], openedRecord.name,
+  $('record-pdf'), $('record-message'));
 
 overlay.onpointerdown = event => {
   if (mode !== 'edit' || editor.preview) return;

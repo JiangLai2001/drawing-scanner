@@ -48,9 +48,17 @@
           </div>
           <div class="scanner-controls" id="edit-controls" hidden>
             <button id="save-page" type="button" class="primary">保存扫描件</button>
-            <button id="toggle-preview" type="button" class="button">黑白预览</button>
+            <button id="toggle-preview" type="button" class="button">预览扫描件</button>
+            <button id="rotate-page" type="button" class="button">旋转 90°</button>
             <button id="discard" type="button" class="text-button">取消</button>
           </div>
+          <fieldset id="scan-filters" class="filters" hidden>
+            <legend>扫描滤镜</legend>
+            <label><input type="radio" name="filter" value="bw" checked><span>黑白</span></label>
+            <label><input type="radio" name="filter" value="enhance"><span>去阴影</span></label>
+            <label><input type="radio" name="filter" value="gray"><span>灰度</span></label>
+            <label><input type="radio" name="filter" value="color"><span>原色</span></label>
+          </fieldset>
           <input id="import-file" type="file" accept="image/*" hidden>
           <p id="notice" class="notice" role="status" aria-live="polite"></p>
         </section>
@@ -58,6 +66,7 @@
           <div class="queue-head"><h2 id="batch-heading">本次扫描</h2><span id="batch-count">0 张</span></div>
           <div id="batch-list" class="batch-list"></div>
           <div id="batch-empty" class="batch-empty"><span aria-hidden="true">▤</span><p>拍摄后，扫描件会出现在这里。</p></div>
+          <div class="batch-actions" id="batch-actions" hidden><button id="batch-pdf" type="button" class="button">下载本批 PDF</button></div>
         </aside>
       </div>
     </section>
@@ -70,7 +79,12 @@
   <dialog id="record-dialog">
     <form method="dialog" class="dialog-head"><h2>图纸详情</h2><button class="button" type="submit">关闭</button></form>
     <img id="record-image" alt="图纸扫描件">
-    <div class="detail-links"><a id="record-download" download>下载扫描件</a><a id="record-original" target="_blank" rel="noopener">查看原图</a></div>
+    <div class="detail-links">
+      <button id="record-edit" class="button" type="button">调整扫描件</button>
+      <a id="record-download" download>下载图片</a>
+      <button id="record-pdf" class="text-button" type="button">下载 PDF</button>
+      <a id="record-original" target="_blank" rel="noopener">查看原图</a>
+    </div>
     <form id="rename-form" class="record-form">
       <label for="record-name">图纸名称</label>
       <div class="rename"><input id="record-name" maxlength="120" required><button class="primary" type="submit">保存名称</button></div>
