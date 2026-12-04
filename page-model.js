@@ -45,7 +45,7 @@ export function detectWithModel(source) {
   const id = ++sequence;
   return new Promise(resolve => {
     // A slow model download must never hold the user's scanned page indefinitely.
-    const timeout = setTimeout(() => finish(id, null), warmed ? 5000 : 15000);
+    const timeout = setTimeout(() => finish(id, null), warmed ? 5000 : 30000);
     waiting.set(id, {resolve, timeout});
     worker.postMessage({id, pixels}, [pixels.buffer]);
   });

@@ -5,10 +5,25 @@ const size = 256;
 const length = size * size;
 ort.env.wasm.numThreads = 1;
 ort.env.wasm.wasmPaths = new URL('./vendor/ort/', import.meta.url).href;
-ort.env.wasm.initTimeout = 13000;
+ort.env.wasm.initTimeout = 15000;
 const modelUrl = new URL('./models/fastvit_t8_h_e_bifpn_256_fp32.onnx', import.meta.url);
+const wasmUrl = new URL('./vendor/ort/ort-wasm-simd-threaded.wasm', import.meta.url);
 let sessionPromise;
 let queue = Promise.resolve();
+
+async function loadSession() {
+  const bytes = async url => {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error('推理文件加载失败');
+    return response.arrayBuffer();
+  };
+  // Fetch the runtime and model together, so a slow connection does not delay the second download.
+  const [weights, runtime] = await Promise.all([bytes(modelUrl), bytes(wasmUrl)]);
+  ort.env.wasm.wasmBinary = runtime;
+  return ort.InferenceSession.create(weights, {
+    executionProviders: ['wasm'], graphOptimizationLevel: 'all'
+  });
+}
 
 function inputTensor(pixels) {
   const data = new Float32Array(length * 3);
@@ -81,9 +96,7 @@ async function detect(session, pixels) {
 self.onmessage = ({data: {id, pixels}}) => {
   queue = queue.then(async () => {
     try {
-      sessionPromise ??= ort.InferenceSession.create(modelUrl.href, {
-        executionProviders: ['wasm'], graphOptimizationLevel: 'all'
-      });
+      sessionPromise ??= loadSession();
       const result = await detect(await sessionPromise, pixels);
       self.postMessage({id, result});
     } catch {
