@@ -66,17 +66,25 @@ function components(mask, width, height, minSize, minSpan) {
       bottom = Math.max(bottom, y);
       // One sample in three keeps the hull inexpensive on filled components.
       if (head % 3 === 0) outline.push({x, y});
-      for (const next of [x > 0 ? pos - 1 : -1, x + 1 < width ? pos + 1 : -1, pos - width, pos + width]) {
-        if (next < 0 || !mask[next]) continue;
-        mask[next] = 0;
-        queue[tail++] = next;
-      }
+      if (x > 0 && mask[pos - 1]) { mask[pos - 1] = 0; queue[tail++] = pos - 1; }
+      if (x + 1 < width && mask[pos + 1]) { mask[pos + 1] = 0; queue[tail++] = pos + 1; }
+      if (mask[pos - width]) { mask[pos - width] = 0; queue[tail++] = pos - width; }
+      if (mask[pos + width]) { mask[pos + width] = 0; queue[tail++] = pos + width; }
     }
     if (tail >= minSize && right - left > minSpan && bottom - top > minSpan) {
-      areas.push(convexHull(outline));
+      const touches = Number(left <= 1) + Number(top <= 1) + Number(right >= width - 2) + Number(bottom >= height - 2);
+      areas.push({hull: convexHull(outline), touches, size: tail});
     }
   }
   return areas;
+}
+
+function median(values) {
+  return values.sort((a, b) => a - b)[Math.floor(values.length / 2)] ?? 0;
+}
+
+function includesPoint(points, point) {
+  return points.every((start, i) => cross(start, points[(i + 1) % points.length], point) >= 0);
 }
 
 function otsu(histogram, count, sum) {
@@ -107,18 +115,20 @@ function refineOutline(corners, sample, width, height) {
     for (let i = 2; i < 19; i++) {
       const t = i / 20 - .5, fraction = t + .5;
       const x = start.x + dx * fraction, y = start.y + dy * fraction;
-      let best = 17;
+      let best = 8;
       let offset = 0;
       for (let shift = -radius; shift <= radius; shift++) {
         const inside = sample(x + nx * (shift + 2), y + ny * (shift + 2));
         const outside = sample(x + nx * (shift - 2), y + ny * (shift - 2));
-        const evidence = Math.abs(inside - outside) - 1.6 * Math.abs(shift);
+        const innerBand = sample(x + nx * (shift + 5), y + ny * (shift + 5));
+        const outerBand = sample(x + nx * (shift - 5), y + ny * (shift - 5));
+        const evidence = Math.abs(inside - outside) * .55 + Math.abs(innerBand - outerBand) * .45 - .95 * Math.abs(shift);
         if (evidence > best) {
           best = evidence;
           offset = shift;
         }
       }
-      if (best > 17) observations.push({t, offset});
+      if (best > 8) observations.push({t, offset});
     }
     let move = 0, slope = 0;
     if (observations.length >= 9) {
@@ -147,7 +157,40 @@ function refineOutline(corners, sample, width, height) {
   });
 }
 
-export function detectPage({data, width, height}) {
+function boundaryEvidence(points, sample, gradient, width, height) {
+  const span = Math.min(width, height);
+  const far = clamp(Math.round(span * .046), 8, 20);
+  const near = Math.max(3, Math.round(far / 3));
+  const evidence = points.map((a, index) => {
+    const b = points[(index + 1) % 4];
+    const length = distance(a, b);
+    const nx = (a.y - b.y) / length, ny = (b.x - a.x) / length;
+    let edges = 0;
+    const differences = [];
+    for (let j = 2; j < 15; j++) {
+      const t = j / 16;
+      const x = a.x + (b.x - a.x) * t, y = a.y + (b.y - a.y) * t;
+      const inside = (sample(x + nx * near, y + ny * near) + sample(x + nx * far, y + ny * far)) / 2;
+      const outside = (sample(x - nx * near, y - ny * near) + sample(x - nx * far, y - ny * far)) / 2;
+      differences.push(inside - outside);
+      for (let shift = -near; shift <= near; shift++) {
+        const column = clamp(Math.round(x + nx * shift), 0, width - 1);
+        const row = clamp(Math.round(y + ny * shift), 0, height - 1);
+        if (gradient[row * width + column] > 29) {
+          edges++;
+          break;
+        }
+      }
+    }
+    return {edges: edges / differences.length, contrast: median(differences)};
+  });
+  const broad = Math.abs(median(evidence.map(side => side.contrast)));
+  const sides = evidence.filter(side => side.edges >= .3 || Math.abs(side.contrast) >= 5).length;
+  const support = evidence.reduce((sum, side) => sum + side.edges, 0) / 4;
+  return {broad, sides, support};
+}
+
+export function detectPage({data, width, height}, guide) {
   const pixels = width * height;
   const grayscale = new Uint8Array(pixels);
   const histogram = new Uint32Array(256);
@@ -170,56 +213,69 @@ export function detectPage({data, width, height}) {
       const below = grayscale[p + width - 1] + 2 * grayscale[p + width] + grayscale[p + width + 1];
       const strength = Math.abs(left - right) + Math.abs(above - below);
       gradient[p] = strength;
-      if (strength > 96) {
+      if (strength > 37) {
         edges[p] = edges[p - 1] = edges[p + 1] = edges[p - width] = edges[p + width] = 1;
       }
     }
   }
-  const minSpan = Math.min(width, height) * .28;
-  const hulls = components(edges, width, height, Math.round(minSpan * 2), minSpan);
+  const minSpan = Math.min(width, height) * .25;
+  const hulls = components(edges, width, height, Math.round(minSpan * 2), minSpan)
+    .map(({hull}) => ({hull, source: 'edge'}));
+  const sample = (x, y) => grayscale[clamp(Math.round(y), 0, height - 1) * width + clamp(Math.round(x), 0, width - 1)];
   const split = otsu(histogram, pixels, sum);
-  // Bright or dark paper can give a connected outline even when individual edges have small gaps.
-  for (const brighter of [true, false]) {
-    const mask = Uint8Array.from(grayscale, value => (value > split) === brighter ? 1 : 0);
-    hulls.push(...components(mask, width, height, Math.round(pixels * .065), minSpan));
+  const center = median([.35, .5, .65].flatMap(y => [.35, .5, .65].map(x => sample(x * width, y * height))));
+  const border = median(Array.from({length: 9}, (_, i) => {
+    const t = (i + 1) / 10;
+    return [sample(t * width, 1), sample(t * width, height - 2), sample(1, t * height), sample(width - 2, t * height)];
+  }).flat());
+  const foregroundBright = center >= border;
+  const thresholds = [{tone: split, brighter: true}, {tone: split, brighter: false}];
+  if (Math.abs(center - border) >= 4) {
+    const tone = Math.round((center + border) / 2);
+    if (Math.abs(tone - split) > 2) thresholds.push({tone, brighter: foregroundBright});
+  }
+  let clipped = null;
+  for (const {tone, brighter} of thresholds) {
+    const mask = Uint8Array.from(grayscale, value => (value > tone) === brighter ? 1 : 0);
+    for (const {hull, touches, size} of components(mask, width, height, Math.round(pixels * .075), minSpan)) {
+      if (!touches) {
+        hulls.push({hull, source: 'paper'});
+        continue;
+      }
+      if (touches < 4 && size > pixels * .2 && brighter === foregroundBright &&
+          Math.abs(center - border) >= 9 && includesPoint(hull, {x: width / 2, y: height / 2})) {
+        const area = polygonArea(hull) / pixels;
+        if (!clipped || area > clipped.area) clipped = {hull, area};
+      }
+    }
+  }
+  if (guide && validQuad(guide)) {
+    hulls.unshift({hull: guide.map(({x, y}) => ({x: x * (width - 1), y: y * (height - 1)})), source: 'model'});
   }
 
   let winner = null;
-  const sample = (x, y) => grayscale[clamp(Math.round(y), 0, height - 1) * width + clamp(Math.round(x), 0, width - 1)];
-  for (const outline of hulls) {
+  for (const {hull: outline, source} of hulls) {
     if (outline.length < 4) continue;
-    const corners = quadrilateral(outline);
+    const corners = source === 'model' ? outline : quadrilateral(outline);
     const area = polygonArea(corners) / pixels;
     const normalized = corners.map(point => ({x: point.x / (width - 1), y: point.y / (height - 1)}));
-    if (area < .12 || area > .95 || !validQuad(normalized)) continue;
-    if (corners.some(({x, y}) => x < 3 || y < 3 || x > width - 4 || y > height - 4)) continue;
-    if (polygonArea(outline) > area * pixels * 1.19) continue;
-    let support = 0, contrast = 0, weakest = 1;
-    for (let i = 0; i < 4; i++) {
-      const a = corners[i], b = corners[(i + 1) % 4];
-      const length = distance(a, b);
-      const nx = (a.y - b.y) / length, ny = (b.x - a.x) / length;
-      let edgeHits = 0;
-      for (let j = 1; j <= 15; j++) {
-        const t = j / 16;
-        const x = a.x + (b.x - a.x) * t, y = a.y + (b.y - a.y) * t;
-        contrast += sample(x + nx * 8, y + ny * 8) - sample(x - nx * 8, y - ny * 8);
-        for (let shift = -5; shift <= 5; shift++) {
-          const column = clamp(Math.round(x + nx * shift), 0, width - 1);
-          const row = clamp(Math.round(y + ny * shift), 0, height - 1);
-          if (gradient[row * width + column] > 63) {
-            edgeHits++;
-            break;
-          }
-        }
-      }
-      support += edgeHits / 15;
-      weakest = Math.min(weakest, edgeHits / 15);
-    }
-    if (weakest < .27 || support < 2.3) continue;
-    // Full sheets usually cover more area and have consistent contrast around their perimeter.
-    const score = area * .7 + support / 4 * .23 + clamp(Math.abs(contrast / 60) / 90, 0, 1) * .26;
-    if (!winner || score > winner.score) winner = {corners: normalized, score};
+    if (area < .08 || area > .98 || !validQuad(normalized)) continue;
+    if (corners.some(({x, y}) => x < 1.5 || y < 1.5 || x > width - 2.5 || y > height - 2.5)) continue;
+    if (polygonArea(outline) > area * pixels * 1.22) continue;
+    const {broad, sides, support} = boundaryEvidence(corners, sample, gradient, width, height);
+    if (source !== 'model' && (sides < 3 || broad < 3.5 && source !== 'paper' || support < .26 && broad < 8)) continue;
+    const score = area * .83 + support * .16 + clamp(broad / 25, 0, 1) * .24 +
+      (source === 'model' ? .13 : 0);
+    if (!winner || score > winner.score) winner = {corners: normalized, source, score, area};
+  }
+  if (clipped) {
+    const alongFrame = winner && [
+      point => point.x < .018, point => point.x > .982,
+      point => point.y < .018, point => point.y > .982
+    ].some(test => winner.corners.filter(test).length >= 2);
+    const insideClippedSheet = winner && winner.area < clipped.area * .84 &&
+      winner.corners.every(({x, y}) => includesPoint(clipped.hull, {x: x * (width - 1), y: y * (height - 1)}));
+    if (!winner || alongFrame || insideClippedSheet) return {clipped: true};
   }
   if (winner) {
     const estimate = winner.corners.map(({x, y}) => ({x: x * (width - 1), y: y * (height - 1)}));
@@ -255,6 +311,18 @@ export function projective(source, target) {
 }
 
 export const UNIT = [{x: 0, y: 0}, {x: 1, y: 0}, {x: 1, y: 1}, {x: 0, y: 1}];
+
+export function includePaperEdges(corners, margin = .012) {
+  if (!validQuad(corners)) return corners;
+  const [a, b, c, d, e, f, g, h] = projective(UNIT, corners);
+  const padded = UNIT.map(point => {
+    const x = point.x === 0 ? -margin : 1 + margin;
+    const y = point.y === 0 ? -margin : 1 + margin;
+    const z = g * x + h * y + 1;
+    return {x: clamp((a * x + b * y + c) / z, 0, 1), y: clamp((d * x + e * y + f) / z, 0, 1)};
+  });
+  return validQuad(padded) ? padded : corners;
+}
 
 export function straighten(image, corners, maxSide = 2400) {
   const sourceWidth = image.width, sourceHeight = image.height;

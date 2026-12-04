@@ -1,4 +1,4 @@
-import {distance, validQuad} from './vision.js';
+import {distance, includePaperEdges, validQuad} from './vision.js';
 import {filterNames} from './scan-effects.js';
 import {detectWithModel} from './page-model.js';
 
@@ -15,6 +15,7 @@ let requestId = 0;
 let stream, animation, framePending = false, lastFrame = 0;
 let mode = 'idle', track = null, editor = null, dragging = null;
 let cameraGeneration = 0, editGeneration = 0;
+let liveGuide = null, guidePending = false, lastGuideAt = -Infinity, frameSize = '', clippedPage = false;
 let uploadCount = 0, autoHold = null, batchRecords = [], allRecords = [];
 let openedRecord = null;
 const batch = Array.from(crypto.getRandomValues(new Uint8Array(12)), byte => byte.toString(16).padStart(2, '0')).join('');
@@ -109,21 +110,24 @@ function renderStage() {
   if (corners) {
     const points = corners.map(point => ({x: bounds.x + point.x * bounds.w, y: bounds.y + point.y * bounds.h}));
     ctx.fillStyle = ready ? '#72ffb629' : '#ffc8651b';
-    ctx.strokeStyle = ready ? '#7affba' : '#ffce6d';
-    ctx.lineWidth = ready ? 2.5 : 2;
     ctx.beginPath();
     points.forEach(({x, y}, i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
     ctx.closePath();
     ctx.fill();
+    const stroke = ready ? '#7affba' : '#ffce6d';
+    ctx.strokeStyle = '#10241eda';
+    ctx.lineWidth = 5;
+    ctx.lineJoin = 'round';
     ctx.stroke();
-    if (editing) {
-      for (const {x, y} of points) {
-        ctx.fillStyle = '#0f392a';
-        ctx.beginPath();
-        ctx.arc(x, y, 8, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-      }
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = ready ? 2.7 : 2.2;
+    ctx.stroke();
+    for (const {x, y} of points) {
+      ctx.fillStyle = '#0f392a';
+      ctx.beginPath();
+      ctx.arc(x, y, editing ? 8 : 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
     }
   }
   if (editing) {
@@ -133,6 +137,8 @@ function renderStage() {
     Boolean(editor.preview || editor.model && !editor.adjusted));
   } else if (autoHold && $('auto-shutter').checked) {
     stageLabel('已拍摄，请换下一张');
+  } else if (clippedPage) {
+    stageLabel('请退远一点，让纸张四角都进入画面');
   } else if (track?.stable) {
     stageLabel($('auto-shutter').checked ? '已对齐，即将拍摄' : '边框已对齐，可以拍摄', true);
   } else {
@@ -151,6 +157,36 @@ function frameSignature(data, width, height) {
   return values;
 }
 
+function sceneChange(a, b) {
+  return a.reduce((sum, value, i) => sum + Math.abs(value - b[i]), 0) / a.length;
+}
+
+function requestLiveGuide(time, signature, generation, size) {
+  const interval = track?.stable ? 1100 : 650;
+  if (guidePending || time - lastGuideAt < interval) return;
+  lastGuideAt = time;
+  guidePending = true;
+  detectWithModel(frame).then(result => {
+    if (generation === cameraGeneration && mode === 'live' && size === frameSize) {
+      liveGuide = result ? {corners: result.corners, signature, at: performance.now()} : null;
+    }
+  }).catch(() => {
+    liveGuide = null;
+  }).finally(() => {
+    guidePending = false;
+  });
+}
+
+function followCorners(corners, previous) {
+  if (!previous) return corners;
+  // A diamond-shaped sheet can swap which corner sorts first as the phone moves.
+  return corners.reduce((best, _, offset) => {
+    const shifted = corners.slice(offset).concat(corners.slice(0, offset));
+    const error = shifted.reduce((sum, point, i) => sum + distance(point, previous[i]), 0);
+    return error < best.error ? {corners: shifted, error} : best;
+  }, {corners, error: Infinity}).corners;
+}
+
 function processLiveFrame(time) {
   if (!stream || mode !== 'live') return;
   animation = requestAnimationFrame(processLiveFrame);
@@ -159,34 +195,50 @@ function processLiveFrame(time) {
   const scale = Math.min(1, 400 / Math.max(video.videoWidth, video.videoHeight));
   frame.width = Math.round(video.videoWidth * scale);
   frame.height = Math.round(video.videoHeight * scale);
+  const size = frame.width + 'x' + frame.height;
+  if (frameSize !== size) {
+    frameSize = size;
+    liveGuide = null;
+    track = null;
+  }
   frameContext.drawImage(video, 0, 0, frame.width, frame.height);
   const image = frameContext.getImageData(0, 0, frame.width, frame.height);
   const signature = frameSignature(image.data, frame.width, frame.height);
   const generation = cameraGeneration;
+  requestLiveGuide(time, signature, generation, size);
+  const guide = liveGuide && time - liveGuide.at < 1650 && sceneChange(signature, liveGuide.signature) < 9 ?
+    liveGuide.corners : undefined;
   framePending = true;
-  runVision('detect', image).then(result => {
+  runVision('detect', image, {guide}).then(result => {
     if (mode !== 'live' || generation !== cameraGeneration) return;
-    if (!result) {
-      track = null;
+    clippedPage = Boolean(result?.clipped);
+    if (!result?.corners) {
+      track = !clippedPage && track && time - track.lastSeen < 220 && sceneChange(signature, track.signature) < 11 ?
+        {...track, since: time, stable: false} : null;
       if (autoHold) {
-        autoHold.missingSince ??= time;
-        if (time - autoHold.missingSince > 350) autoHold = null;
+        if (clippedPage) autoHold.missingSince = null;
+        else {
+          autoHold.missingSince ??= time;
+          if (time - autoHold.missingSince > 350) autoHold = null;
+        }
       }
       renderStage();
       return;
     }
     if (autoHold) {
-      const change = signature.reduce((sum, value, i) => sum + Math.abs(value - autoHold.signature[i]), 0) / signature.length;
+      const change = sceneChange(signature, autoHold.signature);
       if (change > 30) autoHold = null;
       else autoHold.missingSince = null;
     }
-    const motion = track ? Math.max(...track.raw.map((point, i) => distance(point, result.corners[i]))) : Infinity;
+    const aligned = followCorners(result.corners, track?.raw);
+    const motion = track ? Math.max(...track.raw.map((point, i) => distance(point, aligned[i]))) : Infinity;
     const since = motion < .025 ? track.since : time;
-    const corners = motion < .075 ? result.corners.map((point, i) => ({
-      x: point.x * .46 + track.corners[i].x * .54,
-      y: point.y * .46 + track.corners[i].y * .54
-    })) : result.corners;
-    track = {corners, raw: result.corners, stable: time - since >= 330, since, signature};
+    const proportion = motion < .012 ? .36 : .7;
+    const corners = motion < .075 ? aligned.map((point, i) => ({
+      x: point.x * proportion + track.corners[i].x * (1 - proportion),
+      y: point.y * proportion + track.corners[i].y * (1 - proportion)
+    })) : aligned;
+    track = {corners, raw: aligned, stable: time - since >= 330, since, signature, lastSeen: time};
     renderStage();
     if (!autoHold && $('auto-shutter').checked && time - since > 600) capture();
   }).catch(error => {
@@ -240,16 +292,19 @@ function stopCamera() {
   video.srcObject = null;
   track = null;
   autoHold = null;
+  liveGuide = null;
+  frameSize = '';
+  clippedPage = false;
+  lastGuideAt = -Infinity;
   if (mode === 'live') mode = 'idle';
   renderStage();
 }
 
 async function preciseCorners(source) {
   const model = await detectWithModel(source);
-  if (model) return {corners: model.corners, model: true};
   const small = resizedCanvas(source, 550);
-  const result = await runVision('detect', imagePixels(small));
-  return {corners: result?.corners, model: false};
+  const result = await runVision('detect', imagePixels(small), {guide: model?.corners});
+  return {corners: result?.corners && includePaperEdges(result.corners), model: result?.source === 'model', clipped: result?.clipped};
 }
 
 function capture() {
@@ -287,7 +342,8 @@ async function editPhoto(source, corners, record = null) {
       editor.corners = detected.corners;
       editor.model = detected.model;
     } else if (!corners) {
-      setNotice('未找到完整纸张轮廓，请拖动四角确认裁剪范围。');
+      setNotice(detected.clipped ? '纸张有部分超出画面，建议退远一点重拍，也可以手动调整裁剪。' :
+        '未找到完整纸张轮廓，请拖动四角确认裁剪范围。');
     }
   } catch (error) {
     setNotice(error.message);
@@ -390,10 +446,17 @@ async function queuePage(source, settings, {refine = false} = {}) {
   try {
     if (refine) {
       const detected = await preciseCorners(source);
-      const isNearPreview = detected.corners && Math.max(...detected.corners.map((point, index) => distance(point, settings.corners[index]))) < .07;
-      if (detected.model || isNearPreview) {
-        settings = {...settings, corners: detected.corners};
+      if (detected.clipped) {
+        entry.status = 'crop-review';
+        entry.retry = () => {
+          batchRecords = batchRecords.filter(row => row !== entry);
+          renderBatch();
+          editPhoto(source);
+        };
+        setNotice('这张图纸的四角没有拍全，可点击本次扫描中的缩略图复核。');
+        return;
       }
+      if (detected.corners) settings = {...settings, corners: detected.corners};
     }
     const outputs = await imageOutputs(source, settings);
     entry.scan = outputs.scan;
@@ -444,7 +507,8 @@ async function replacePage(current, settings) {
   }
 }
 
-const statuses = {queued: '等待识别', processing: '处理中', complete: '已识别', review: '待复核', failed: '保存失败，点击重试'};
+const statuses = {queued: '等待识别', processing: '处理中', complete: '已识别', review: '待复核',
+  failed: '保存失败，点击重试', 'crop-review': '四角未拍全，点击复核'};
 
 function recordCard(record) {
   const button = document.createElement('button');
