@@ -1,26 +1,22 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" class="dark">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <title>OCS · Open CamScanner</title>
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#000000" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <title>智能扫描王 · 实时框选转 A4 PDF</title>
     <meta
       name="description"
-      content="开源、纯前端的文档扫描：自动裁边、透视校正、智能高清增强，并导出为 PDF。"
+      content="手机点开即用的实时框选文档扫描工具：实时自动贴边、智能高清去阴影、一键输出标准 A4 PDF。"
     />
-    <!-- 必须用 %BASE_URL%，否则部署到 /<repo>/ 子路径后图标 404 -->
     <link rel="icon" href="%BASE_URL%favicon.svg" />
-    <script>
-      // 首帧前恢复主题，避免闪烁
-      try {
-        var t = localStorage.getItem('ocs:theme')
-        if (t === 'dark' || (!t && matchMedia('(prefers-color-scheme: dark)').matches)) {
-          document.documentElement.classList.add('dark')
-        }
-      } catch (e) {}
-    </script>
   </head>
-  <body class="min-h-screen bg-background text-foreground antialiased">
+  <body class="h-full overflow-hidden bg-black text-white antialiased">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

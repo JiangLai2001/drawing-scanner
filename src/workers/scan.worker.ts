@@ -1,8 +1,10 @@
 /// <reference lib="webworker" />
 import { exportPdf, type PdfPageInput } from '@/lib/pdf'
+import { FILTERS, type FilterId } from '@/lib/scan/filters'
 import { processScan, type Stage } from '@/lib/scan/pipeline'
-import { detectModel } from '@/lib/scan/detect-model'
+import { detectModel, isModelReady, warmupModel } from '@/lib/scan/detect-model'
 import { detectClassic } from '@/lib/scan/detect-classic'
+import { detectLiveFallback } from '@/lib/scan/detect-live'
 import { fitSize, resizeRgba } from '@/lib/scan/resize'
 import type { Quad, RgbImage } from '@/lib/scan/types'
 import type { WorkerRequest, WorkerResponse } from '@/lib/worker-protocol'
@@ -16,7 +18,7 @@ const sources = new Map<string, Source>()
 
 const post = (msg: WorkerResponse) => self.postMessage(msg)
 
-function decode(bitmap: ImageBitmap, rotation: number): RgbImage {
+function decode(bitmap: ImageBitmap, rotation: number, maxSide = MAX_SOURCE_SIDE): RgbImage {
   const swap = rotation % 180 !== 0
   const w = swap ? bitmap.height : bitmap.width
   const h = swap ? bitmap.width : bitmap.height
@@ -28,8 +30,8 @@ function decode(bitmap: ImageBitmap, rotation: number): RgbImage {
   ctx.drawImage(bitmap, -bitmap.width / 2, -bitmap.height / 2)
   bitmap.close()
   const img: RgbImage = { width: w, height: h, data: ctx.getImageData(0, 0, w, h).data }
-  if (Math.max(w, h) > MAX_SOURCE_SIDE) {
-    const size = fitSize(w, h, MAX_SOURCE_SIDE)
+  if (Math.max(w, h) > maxSide) {
+    const size = fitSize(w, h, maxSide)
     return {
       width: size.width,
       height: size.height,
@@ -47,26 +49,51 @@ function encode(img: RgbImage, type: 'image/png' | 'image/jpeg', quality?: numbe
   return canvas.convertToBlob({ type, quality })
 }
 
-function progress(id: number, stage: string, progress: number) {
-  post({ id, type: 'progress', stage, progress })
+function progress(id: number, stage: string, progressVal: number) {
+  post({ id, type: 'progress', stage, progress: progressVal })
 }
 
 const STAGE_PROGRESS: Record<Stage, number> = { warp: 0.15, enhance: 0.45, binarize: 0.75 }
 
 /**
  * 纸张检测：优先使用端侧模型（DocAligner 四角热力图），模型不可用或置信度不足时
- * 回退到经典亮度分割。返回原图坐标系的四角；都失败时返回 null。
+ * 回退到多线索检测。返回原图坐标系的四角；都失败时返回 null。
  */
 async function detect(src: RgbImage, onModelProgress?: (p: number) => void): Promise<Quad | null> {
   const model = await detectModel(src, onModelProgress)
   if (model) return model
-  return detectClassic(src)
+  return detectLiveFallback(src) ?? detectClassic(src)
 }
 
 async function handle(req: WorkerRequest): Promise<void> {
   switch (req.type) {
     case 'release': {
       sources.delete(req.sourceId)
+      return
+    }
+    case 'warmup': {
+      const ready = await warmupModel()
+      post({ id: req.id, type: 'done', kind: 'warmup', ready })
+      return
+    }
+    case 'live-detect': {
+      const img = decode(req.bitmap, 0, 384)
+      let quad: Quad | null = null
+      let byModel = false
+      if (isModelReady()) {
+        quad = await detectModel(img)
+        if (quad) byModel = true
+      }
+      if (!quad) {
+        quad = detectLiveFallback(img)
+      }
+      const normQuad = quad
+        ? (quad.map((p) => ({
+            x: p.x / Math.max(1, img.width),
+            y: p.y / Math.max(1, img.height),
+          })) as Quad)
+        : null
+      post({ id: req.id, type: 'done', kind: 'live-detect', normQuad, byModel })
       return
     }
     case 'analyze': {
@@ -76,10 +103,9 @@ async function handle(req: WorkerRequest): Promise<void> {
       let quad: Quad | null = null
       if (req.detect) {
         try {
-          // 首次运行要下载并编译模型，这段时间用进度条告诉用户还在工作
           quad = await detect(img, (p) => progress(req.id, 'detect', 0.05 + p * 0.75))
         } catch {
-          quad = detectClassic(img)
+          quad = detectLiveFallback(img) ?? detectClassic(img)
         }
       }
       let preview: Blob | null = null
@@ -116,9 +142,37 @@ async function handle(req: WorkerRequest): Promise<void> {
       try {
         quad = await detect(src)
       } catch {
-        quad = detectClassic(src)
+        quad = detectLiveFallback(src) ?? detectClassic(src)
       }
       post({ id: req.id, type: 'done', kind: 'detect', quad })
+      return
+    }
+    case 'thumbs': {
+      const src = sources.get(req.sourceId)
+      if (!src) throw new Error('原图已释放，请重新打开')
+      const thumbMax = req.maxSize ?? 180
+      // 先一次性把透视拉正缩到小图，再在其上快速生成 6 个滤镜缩略卡（总耗时 <30ms）
+      const warpedSmall = processScan(src, req.quad, {
+        filter: 'original',
+        params: { enhance: 0, deshadow: 0, sharpen: 0 },
+        maxSize: thumbMax,
+      })
+      const entries = await Promise.all(
+        FILTERS.map(async (f) => {
+          const out =
+            f.id === 'original'
+              ? warpedSmall
+              : processScan(warpedSmall, null, {
+                  filter: f.id,
+                  params: f.defaults,
+                  maxSize: thumbMax,
+                })
+          const blob = await encode(out, 'image/jpeg', 0.82)
+          return [f.id, blob] as const
+        }),
+      )
+      const thumbs = Object.fromEntries(entries) as Record<FilterId, Blob>
+      post({ id: req.id, type: 'done', kind: 'thumbs', thumbs })
       return
     }
     case 'preview':
@@ -145,9 +199,15 @@ async function handle(req: WorkerRequest): Promise<void> {
         return
       }
       progress(req.id, 'encode', 0.9)
-      const [blob, thumb] = await Promise.all([
-        encode(out, 'image/png'),
+      const rawImg = processScan(src, req.quad, {
+        filter: 'original',
+        params: { enhance: 0, deshadow: 0, sharpen: 0 },
+        maxSize: Math.min(req.maxSize, 1400),
+      })
+      const [blob, thumb, rawPreview] = await Promise.all([
+        encode(out, 'image/jpeg', 0.92),
         encode(scaledThumb(out), 'image/jpeg', 0.85),
+        encode(rawImg, 'image/jpeg', 0.86),
       ])
       post({
         id: req.id,
@@ -155,6 +215,7 @@ async function handle(req: WorkerRequest): Promise<void> {
         kind: 'render',
         blob,
         thumb,
+        rawPreview,
         width: out.width,
         height: out.height,
       })
@@ -164,7 +225,7 @@ async function handle(req: WorkerRequest): Promise<void> {
       const inputs: PdfPageInput[] = []
       for (let i = 0; i < req.pages.length; i++) {
         const page = req.pages[i]!
-        if (req.format === 'jpeg') {
+        if (req.format === 'jpeg' && page.blob.type !== 'image/jpeg') {
           const bitmap = await createImageBitmap(page.blob)
           const canvas = new OffscreenCanvas(bitmap.width, bitmap.height)
           const ctx = canvas.getContext('2d')
@@ -174,6 +235,13 @@ async function handle(req: WorkerRequest): Promise<void> {
           const jpg = await canvas.convertToBlob({ type: 'image/jpeg', quality: req.jpegQuality })
           inputs.push({
             bytes: new Uint8Array(await jpg.arrayBuffer()),
+            mime: 'image/jpeg',
+            width: page.width,
+            height: page.height,
+          })
+        } else if (page.blob.type === 'image/jpeg') {
+          inputs.push({
+            bytes: new Uint8Array(await page.blob.arrayBuffer()),
             mime: 'image/jpeg',
             width: page.width,
             height: page.height,

@@ -248,21 +248,39 @@ export function modelQuadSize(quad: Quad): { width: number; height: number } {
 
 let shared: DocumentCornerModel | null = null
 
+function ensureShared(onProgress?: (p: number) => void): DocumentCornerModel {
+  if (!shared) {
+    shared = new DocumentCornerModel({
+      modelUrl: `${import.meta.env.BASE_URL}models/fastvit_t8_h_e_bifpn_256_fp32.onnx`,
+      providers: ['webgpu', 'wasm'],
+      onProgress: (loaded, total) => onProgress?.(total > 0 ? loaded / total : 0),
+    })
+  }
+  return shared
+}
+
+export function isModelReady(): boolean {
+  return shared?.ready ?? false
+}
+
+export async function warmupModel(): Promise<boolean> {
+  try {
+    await ensureShared().init()
+    return true
+  } catch {
+    return false
+  }
+}
+
 /** 包一层，失败时返回 null（由调用方回退到经典检测） */
 export async function detectModel(
   src: RgbImage,
   onProgress?: (p: number) => void,
 ): Promise<Quad | null> {
   try {
-    if (!shared) {
-      shared = new DocumentCornerModel({
-        modelUrl: `${import.meta.env.BASE_URL}models/fastvit_t8_h_e_bifpn_256_fp32.onnx`,
-        providers: ['webgpu', 'wasm'],
-        onProgress: (loaded, total) => onProgress?.(total > 0 ? loaded / total : 0),
-      })
-    }
+    const model = ensureShared(onProgress)
     onProgress?.(1)
-    const d = await shared.detect(src)
+    const d = await model.detect(src)
     return d.quad
   } catch {
     return null

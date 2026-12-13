@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { encodePng } from './helpers/png'
 import { makeDocumentScene } from './helpers/scene'
 import { detectDocument } from '@/lib/scan/detect'
+import { detectLiveFallback } from '@/lib/scan/detect-live'
 import { warpPerspective, quadOutputSize } from '@/lib/scan/homography'
 import { processScan } from '@/lib/scan/pipeline'
 import { FILTERS, getFilter } from '@/lib/scan/filters'
@@ -61,6 +62,19 @@ describe('文档边缘检测', () => {
       }
     }
     expect(detectDocument({ width: w, height: h, data })).toBeNull()
+  })
+
+  it('实时取景快速回退检测在复杂场景下准确锁定四角', () => {
+    const quad = detectLiveFallback(scene.image)
+    expect(quad).not.toBeNull()
+    let maxErr = 0
+    for (let i = 0; i < 4; i++) {
+      maxErr = Math.max(
+        maxErr,
+        Math.hypot(quad![i]!.x - scene.quad[i]!.x, quad![i]!.y - scene.quad[i]!.y),
+      )
+    }
+    expect(maxErr).toBeLessThan(0.06 * 1200)
   })
 })
 

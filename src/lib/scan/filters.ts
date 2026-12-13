@@ -1,6 +1,6 @@
 import type { EnhanceParams } from './enhance'
 
-export type FilterId = 'original' | 'magic' | 'lighten' | 'gray' | 'bw'
+export type FilterId = 'magic' | 'deshadow' | 'lighten' | 'bw' | 'gray' | 'original'
 
 /** 三个可调维度，取值 0..100 */
 export interface ScanParams {
@@ -12,6 +12,7 @@ export interface ScanParams {
 export interface FilterDef {
   id: FilterId
   label: string
+  hot?: boolean
   defaults: ScanParams
   /** 该滤镜展示哪些滑杆 */
   sliders: (keyof ScanParams)[]
@@ -24,18 +25,30 @@ export const SLIDER_LABELS: Record<keyof ScanParams, string> = {
 }
 
 export const FILTERS: FilterDef[] = [
-  { id: 'original', label: '原图', defaults: { enhance: 0, deshadow: 0, sharpen: 0 }, sliders: [] },
   {
     id: 'magic',
     label: '智能高清',
-    defaults: { enhance: 60, deshadow: 90, sharpen: 50 },
+    hot: true,
+    defaults: { enhance: 65, deshadow: 92, sharpen: 52 },
+    sliders: ['enhance', 'deshadow', 'sharpen'],
+  },
+  {
+    id: 'deshadow',
+    label: '去阴影',
+    defaults: { enhance: 42, deshadow: 100, sharpen: 32 },
     sliders: ['enhance', 'deshadow', 'sharpen'],
   },
   {
     id: 'lighten',
     label: '增亮',
-    defaults: { enhance: 40, deshadow: 70, sharpen: 20 },
+    defaults: { enhance: 45, deshadow: 75, sharpen: 25 },
     sliders: ['enhance', 'deshadow', 'sharpen'],
+  },
+  {
+    id: 'bw',
+    label: '黑白',
+    defaults: { enhance: 42, deshadow: 92, sharpen: 0 },
+    sliders: ['enhance', 'deshadow'],
   },
   {
     id: 'gray',
@@ -44,15 +57,15 @@ export const FILTERS: FilterDef[] = [
     sliders: ['enhance', 'deshadow', 'sharpen'],
   },
   {
-    id: 'bw',
-    label: '黑白',
-    defaults: { enhance: 40, deshadow: 90, sharpen: 0 },
-    sliders: ['enhance', 'deshadow'],
+    id: 'original',
+    label: '原图',
+    defaults: { enhance: 0, deshadow: 0, sharpen: 0 },
+    sliders: [],
   },
 ]
 
 export function getFilter(id: FilterId): FilterDef {
-  return FILTERS.find((f) => f.id === id) ?? FILTERS[1]!
+  return FILTERS.find((f) => f.id === id) ?? FILTERS[0]!
 }
 
 const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v)
@@ -64,6 +77,15 @@ export function toEnhanceParams(filter: FilterId, params: ScanParams): EnhancePa
   const d = t(params.deshadow)
   const s = t(params.sharpen)
   switch (filter) {
+    case 'deshadow':
+      return {
+        normalize: d,
+        contrast: 0.3 + 0.45 * e,
+        clahe: 1.0 * e,
+        sharpen: 0.7 * s,
+        saturation: 1.04,
+        gamma: 1.03,
+      }
     case 'lighten':
       return {
         normalize: 0.85 * d,
@@ -99,7 +121,6 @@ export function toEnhanceParams(filter: FilterId, params: ScanParams): EnhancePa
 
 /** 黑白模式的 Sauvola 参数：增强越高 k 越大 → 背景更干净、笔画更细 */
 export function binarizeParams(params: ScanParams, width: number): { window: number; k: number } {
-  // 小窗口 + 低 k：细笔画和蓝笔迹能还原出来
   let window = Math.round(width / 80)
   if (window % 2 === 0) window++
   window = Math.min(31, Math.max(9, window))

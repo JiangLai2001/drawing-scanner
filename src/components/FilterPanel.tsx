@@ -16,6 +16,7 @@ import { cn } from '@/lib/utils'
 const ICONS: Record<FilterId, typeof Sparkles> = {
   original: ImageIcon,
   magic: Sparkles,
+  deshadow: SunMedium,
   lighten: SunMedium,
   gray: Contrast,
   bw: CircleDashed,

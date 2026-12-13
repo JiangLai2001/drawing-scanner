@@ -1,7 +1,7 @@
-import { createContext, useContext } from 'react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { useScanWorker, type ProgressHandler } from './useScanWorker'
 import { useToast } from '@/components/Toaster'
+import type { CapturedShot } from '@/components/LiveCamera'
 import { getFilter, type FilterId, type ScanParams } from '@/lib/scan/filters'
 import type { Quad } from '@/lib/scan/types'
 import type { PdfOptions } from '@/lib/pdf'
@@ -15,9 +15,7 @@ export const RENDER_SIZES = [
   { value: 3000, label: '高清 · 3000px' },
 ] as const
 
-/** 编辑器实时预览的最长边 */
 const PREVIEW_SIZE = 1000
-/** 裁边画布底图的最长边 */
 const CANVAS_PREVIEW_SIZE = 1600
 const DEFAULT_FILTER: FilterId = 'magic'
 
@@ -26,13 +24,22 @@ export type PageStatus = 'queued' | 'processing' | 'ready' | 'error'
 export interface PageItem {
   id: string
   name: string
-  /** 原图，重新编辑时再次解码 */
+  /** 拍摄或导入的原图 */
   source: Blob
+  srcWidth: number
+  srcHeight: number
+  /** 增强后的主图 */
   master: Blob | null
+  /** 未增强但已透视拉正的对比图（用于图2显影与图3按住对比） */
+  rawPreview: Blob | null
   thumb: Blob | null
+  /** 6 种滤镜的实时小缩略图（用于图3底部滤镜卡片条） */
+  filterThumbs?: Record<FilterId, Blob>
   width: number
   height: number
   quad: Quad | null
+  /** 实时取景已锁定的归一化四角（作为高清精检的兜底） */
+  hintNormQuad?: Quad | null
   filter: FilterId
   params: ScanParams
   rotation: number
@@ -67,8 +74,20 @@ export interface ExportState {
   progress: number
 }
 
+export interface ExportResult {
+  blob: Blob
+  filename: string
+  pageCount: number
+}
+
 export interface Settings {
   renderSize: number
+}
+
+function defaultDocTitle(): string {
+  const d = new Date()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `扫描全能_${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}.${pad(d.getMinutes())}`
 }
 
 function loadSettings(): Settings {
@@ -86,7 +105,23 @@ function loadSettings(): Settings {
   return { renderSize: 2200 }
 }
 
-/** 扫描仪的状态与操作集合 */
+function rotateQuad90(quad: Quad, oldW: number, oldH: number, delta: 90 | -90): Quad {
+  const clampX = (v: number) => Math.min(oldH - 1, Math.max(0, v))
+  const clampY = (v: number) => Math.min(oldW - 1, Math.max(0, v))
+  if (delta === -90) {
+    const mapPt = (p: { x: number; y: number }) => ({
+      x: clampX(p.y),
+      y: clampY(oldW - 1 - p.x),
+    })
+    return [mapPt(quad[1]), mapPt(quad[2]), mapPt(quad[3]), mapPt(quad[0])]
+  }
+  const mapPt = (p: { x: number; y: number }) => ({
+    x: clampX(oldH - 1 - p.y),
+    y: clampY(p.x),
+  })
+  return [mapPt(quad[3]), mapPt(quad[0]), mapPt(quad[1]), mapPt(quad[2])]
+}
+
 export interface Scanner {
   pages: PageItem[]
   selectedId: string | null
@@ -98,19 +133,25 @@ export interface Scanner {
   settings: Settings
   setSettings: (patch: Partial<Settings>) => void
   readyCount: number
-  importFiles: (files: FileList | File[]) => void
+  warmupModel: () => void
+  detectLiveFrame: (bitmap: ImageBitmap) => Promise<{ normQuad: Quad | null; byModel: boolean }>
+  captureShot: (shot: CapturedShot, replacePageId?: string | null) => string
+  importFiles: (files: FileList | File[], replacePageId?: string | null) => string | null
+  applyPageFilter: (pageId: string, filter: FilterId) => Promise<void>
+  applyPageParams: (pageId: string, patch: Partial<ScanParams>) => void
   removePage: (id: string) => void
   movePage: (id: string, direction: -1 | 1) => void
   reorderPages: (activeId: string, overId: string) => void
   exportImage: (page: PageItem) => void
   retryPage: (id: string) => void
-  rotatePage: (id: string) => Promise<void>
+  rotatePage: (id: string, delta?: 90 | -90) => Promise<void>
   openEditor: (pageId: string) => Promise<void>
   cancelEditor: () => void
   setQuad: (quad: Quad) => void
   setFilter: (filter: FilterId) => void
   setParams: (patch: Partial<ScanParams>) => void
   redetect: () => Promise<void>
+  setFullQuad: () => void
   rotate: (delta: 90 | -90 | 180) => Promise<void>
   saveEditor: () => Promise<void>
   exportPagesPdf: (
@@ -118,6 +159,9 @@ export interface Scanner {
     format: 'jpeg' | 'png',
     jpegQuality: number,
   ) => Promise<boolean>
+  quickExportA4Pdf: () => Promise<ExportResult | null>
+  redownloadExport: (res: ExportResult) => void
+  resetAll: () => void
 }
 
 export function useScanner(): Scanner {
@@ -127,7 +171,7 @@ export function useScanner(): Scanner {
   const [pages, setPages] = useState<PageItem[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [editor, setEditor] = useState<EditorState | null>(null)
-  const [docName, setDocName] = useState('扫描文档')
+  const [docName, setDocName] = useState(defaultDocTitle)
   const [exportState, setExportState] = useState<ExportState | null>(null)
   const [settings, setSettingsState] = useState<Settings>(loadSettings)
 
@@ -137,7 +181,9 @@ export function useScanner(): Scanner {
   const queueRef = useRef<string[]>([])
   const pumpingRef = useRef(false)
   const previewTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const paramTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const previewSeq = useRef(0)
+  const pageRenderSeq = useRef(0)
   const mountedRef = useRef(true)
 
   useEffect(() => {
@@ -150,12 +196,11 @@ export function useScanner(): Scanner {
     docNameRef.current = docName
   }, [docName])
   useEffect(() => {
-    // 开发环境下 Strict Mode / HMR 会「挂载 → 清理 → 重新挂载」，
-    // 必须在每次挂载时重置，否则清理函数留下的 false 会让后续导入全部静默失效
     mountedRef.current = true
     return () => {
       mountedRef.current = false
       if (previewTimer.current) clearTimeout(previewTimer.current)
+      if (paramTimer.current) clearTimeout(paramTimer.current)
     }
   }, [])
 
@@ -173,6 +218,7 @@ export function useScanner(): Scanner {
 
   const updatePage = useCallback((id: string, patch: Partial<PageItem>) => {
     if (!mountedRef.current) return
+    pagesRef.current = pagesRef.current.map((p) => (p.id === id ? { ...p, ...patch } : p))
     setPages((list) => list.map((p) => (p.id === id ? { ...p, ...patch } : p)))
   }, [])
 
@@ -181,13 +227,29 @@ export function useScanner(): Scanner {
     setEditor((e) => (e ? { ...e, ...patch } : e))
   }, [])
 
-  // ---------- 导入与自动扫描队列 ----------
+  // ---------- 实时取景接口 ----------
+
+  const warmupModel = useCallback(() => {
+    void request({ type: 'warmup' }).catch(() => {
+      /* 模型预热失败时自动走经典检测回退 */
+    })
+  }, [request])
+
+  const detectLiveFrame = useCallback(
+    async (bitmap: ImageBitmap) => {
+      const res = await request({ type: 'live-detect', bitmap })
+      return { normQuad: res.normQuad, byModel: res.byModel }
+    },
+    [request],
+  )
+
+  // ---------- 自动裁边 + 拉正 + 智能高清增强队列 ----------
 
   const autoScan = useCallback(
     async (pageId: string) => {
       const page = pagesRef.current.find((p) => p.id === pageId)
       if (!page) return
-      updatePage(pageId, { status: 'processing', progress: 0.02, error: undefined })
+      updatePage(pageId, { status: 'processing', progress: 0.04, error: undefined })
       const sourceId = uid('src-')
       const onProgress: ProgressHandler = (_stage, progress) => updatePage(pageId, { progress })
       try {
@@ -203,38 +265,78 @@ export function useScanner(): Scanner {
           },
           onProgress,
         )
-        const rendered = await request(
-          {
-            type: 'render',
+
+        const fallbackQuad = page.hintNormQuad
+          ? (page.hintNormQuad.map((pt) => ({
+              x: pt.x * analyzed.width,
+              y: pt.y * analyzed.height,
+            })) as Quad)
+          : null
+        const quad = analyzed.quad ?? fallbackQuad
+
+        // 先极速生成一张未增强的拉正预览，供图2激光扫描动画立即展示挺括纸面
+        const fastRaw = await request({
+          type: 'preview',
+          sourceId,
+          quad,
+          filter: 'original',
+          params: { enhance: 0, deshadow: 0, sharpen: 0 },
+          maxSize: 1100,
+        })
+        updatePage(pageId, {
+          srcWidth: analyzed.width,
+          srcHeight: analyzed.height,
+          quad,
+          rawPreview: fastRaw.blob,
+          width: fastRaw.width,
+          height: fastRaw.height,
+        })
+
+        // 并行执行高清智能增强 + 6 种滤镜缩略卡生成
+        const [rendered, thumbsRes] = await Promise.all([
+          request(
+            {
+              type: 'render',
+              sourceId,
+              quad,
+              filter: page.filter,
+              params: page.params,
+              maxSize: settings.renderSize,
+            },
+            onProgress,
+          ),
+          request({
+            type: 'thumbs',
             sourceId,
-            quad: analyzed.quad,
-            filter: DEFAULT_FILTER,
-            params: getFilter(DEFAULT_FILTER).defaults,
-            maxSize: settings.renderSize,
-          },
-          onProgress,
-        )
+            quad,
+            maxSize: 170,
+          }),
+        ])
+
         updatePage(pageId, {
           status: 'ready',
           progress: 1,
+          srcWidth: analyzed.width,
+          srcHeight: analyzed.height,
           master: rendered.blob,
+          rawPreview: rendered.rawPreview,
           thumb: rendered.thumb,
+          filterThumbs: thumbsRes.thumbs,
           width: rendered.width,
           height: rendered.height,
-          quad: analyzed.quad,
-          filter: DEFAULT_FILTER,
-          params: getFilter(DEFAULT_FILTER).defaults,
+          quad,
         })
       } catch (err) {
         updatePage(pageId, {
           status: 'error',
           error: err instanceof Error ? err.message : String(err),
         })
+        toast(err instanceof Error ? err.message : '扫描处理失败', 'destructive')
       } finally {
         release(sourceId)
       }
     },
-    [request, release, settings.renderSize, updatePage],
+    [release, request, settings.renderSize, toast, updatePage],
   )
 
   const pump = useCallback(async () => {
@@ -250,10 +352,64 @@ export function useScanner(): Scanner {
     }
   }, [autoScan])
 
+  const captureShot = useCallback(
+    (shot: CapturedShot, replacePageId?: string | null): string => {
+      if (replacePageId && pagesRef.current.some((p) => p.id === replacePageId)) {
+        updatePage(replacePageId, {
+          source: shot.blob,
+          srcWidth: shot.width,
+          srcHeight: shot.height,
+          master: null,
+          rawPreview: null,
+          thumb: null,
+          filterThumbs: undefined,
+          quad: null,
+          hintNormQuad: shot.normQuad,
+          rotation: 0,
+          status: 'queued',
+          progress: 0,
+          error: undefined,
+        })
+        setSelectedId(replacePageId)
+        queueRef.current.push(replacePageId)
+        void pump()
+        return replacePageId
+      }
+
+      const id = uid('page-')
+      const item: PageItem = {
+        id,
+        name: `第 ${pagesRef.current.length + 1} 页`,
+        source: shot.blob,
+        srcWidth: shot.width,
+        srcHeight: shot.height,
+        master: null,
+        rawPreview: null,
+        thumb: null,
+        width: 0,
+        height: 0,
+        quad: null,
+        hintNormQuad: shot.normQuad,
+        filter: DEFAULT_FILTER,
+        params: getFilter(DEFAULT_FILTER).defaults,
+        rotation: 0,
+        status: 'queued',
+        progress: 0,
+      }
+      pagesRef.current = [...pagesRef.current, item]
+      setPages((list) => [...list, item])
+      setSelectedId(id)
+      queueRef.current.push(id)
+      void pump()
+      return id
+    },
+    [pump, updatePage],
+  )
+
   const importFiles = useCallback(
-    (files: FileList | File[]) => {
+    (files: FileList | File[], replacePageId?: string | null): string | null => {
       const list = Array.from(files)
-      const accepted: PageItem[] = []
+      const validFiles: File[] = []
       for (const file of list) {
         const looksLikeImage =
           file.type.startsWith('image/') ||
@@ -262,72 +418,199 @@ export function useScanner(): Scanner {
           toast(`已跳过非图片文件：${file.name}`, 'destructive')
           continue
         }
-        accepted.push({
-          id: uid('page-'),
-          name: file.name.replace(/\.[^.]+$/, ''),
-          source: file,
+        validFiles.push(file)
+      }
+      if (validFiles.length === 0) return null
+
+      if (
+        replacePageId &&
+        validFiles.length === 1 &&
+        pagesRef.current.some((p) => p.id === replacePageId)
+      ) {
+        const f = validFiles[0]!
+        updatePage(replacePageId, {
+          name: f.name.replace(/\.[^.]+$/, '') || '扫描页',
+          source: f,
+          srcWidth: 0,
+          srcHeight: 0,
           master: null,
+          rawPreview: null,
           thumb: null,
-          width: 0,
-          height: 0,
+          filterThumbs: undefined,
           quad: null,
-          filter: DEFAULT_FILTER,
-          params: getFilter(DEFAULT_FILTER).defaults,
+          hintNormQuad: null,
           rotation: 0,
           status: 'queued',
           progress: 0,
+          error: undefined,
         })
+        setSelectedId(replacePageId)
+        queueRef.current.push(replacePageId)
+        void pump()
+        return replacePageId
       }
-      if (accepted.length === 0) return
+
+      const accepted: PageItem[] = validFiles.map((file, idx) => ({
+        id: uid('page-'),
+        name: file.name.replace(/\.[^.]+$/, '') || `第 ${pagesRef.current.length + idx + 1} 页`,
+        source: file,
+        srcWidth: 0,
+        srcHeight: 0,
+        master: null,
+        rawPreview: null,
+        thumb: null,
+        width: 0,
+        height: 0,
+        quad: null,
+        hintNormQuad: null,
+        filter: DEFAULT_FILTER,
+        params: getFilter(DEFAULT_FILTER).defaults,
+        rotation: 0,
+        status: 'queued',
+        progress: 0,
+      }))
+
       const firstNew = accepted[0]!.id
       queueRef.current.push(...accepted.map((p) => p.id))
       if (mountedRef.current) {
-        // pagesRef 由效果在渲染后同步；这里主动更新，保证紧接着调用的 pump 能看到新页面
         pagesRef.current = [...pagesRef.current, ...accepted]
         setPages((list) => [...list, ...accepted])
-        setSelectedId((cur) => cur ?? firstNew)
+        setSelectedId(firstNew)
       }
       void pump()
+      return firstNew
     },
-    [pump, toast],
+    [pump, toast, updatePage],
   )
 
-  /** 不进编辑器直接顺时针转 90°：按原图重新解码、重新裁边并渲染 */
+  // ---------- 图3 审阅页即时切换滤镜 / 滑杆 / 左转 ----------
+
+  const rerenderExistingPage = useCallback(
+    async (pageId: string, filter: FilterId, params: ScanParams) => {
+      const page = pagesRef.current.find((p) => p.id === pageId)
+      if (!page) return
+      const seq = ++pageRenderSeq.current
+      const sourceId = uid('src-')
+      updatePage(pageId, { status: 'processing', filter, params })
+      try {
+        const bitmap = await createImageBitmap(page.source)
+        await request({
+          type: 'analyze',
+          sourceId,
+          bitmap,
+          rotation: page.rotation,
+          detect: false,
+          previewSize: 0,
+        })
+        const rendered = await request({
+          type: 'render',
+          sourceId,
+          quad: page.quad,
+          filter,
+          params,
+          maxSize: settings.renderSize,
+        })
+        if (pageRenderSeq.current !== seq) return
+        updatePage(pageId, {
+          status: 'ready',
+          progress: 1,
+          master: rendered.blob,
+          rawPreview: rendered.rawPreview,
+          thumb: rendered.thumb,
+          width: rendered.width,
+          height: rendered.height,
+          filter,
+          params,
+        })
+      } catch (err) {
+        if (pageRenderSeq.current !== seq) return
+        updatePage(pageId, { status: 'ready' })
+        toast(err instanceof Error ? err.message : String(err), 'destructive')
+      } finally {
+        release(sourceId)
+      }
+    },
+    [release, request, settings.renderSize, toast, updatePage],
+  )
+
+  const applyPageFilter = useCallback(
+    async (pageId: string, filter: FilterId) => {
+      const page = pagesRef.current.find((p) => p.id === pageId)
+      if (!page || page.filter === filter) return
+      const defaults = getFilter(filter).defaults
+      await rerenderExistingPage(pageId, filter, defaults)
+    },
+    [rerenderExistingPage],
+  )
+
+  const applyPageParams = useCallback(
+    (pageId: string, patch: Partial<ScanParams>) => {
+      const page = pagesRef.current.find((p) => p.id === pageId)
+      if (!page) return
+      const nextParams = { ...page.params, ...patch }
+      updatePage(pageId, { params: nextParams })
+      if (paramTimer.current) clearTimeout(paramTimer.current)
+      paramTimer.current = setTimeout(() => {
+        paramTimer.current = null
+        void rerenderExistingPage(pageId, page.filter, nextParams)
+      }, 200)
+    },
+    [rerenderExistingPage, updatePage],
+  )
+
   const rotatePage = useCallback(
-    async (pageId: string) => {
+    async (pageId: string, delta: 90 | -90 = -90) => {
       const page = pagesRef.current.find((p) => p.id === pageId)
       if (!page || page.status !== 'ready') return
-      const rotation = (page.rotation + 90) % 360
+      const rotation = (((page.rotation + delta) % 360) + 360) % 360
       const sourceId = uid('src-')
       updatePage(pageId, { status: 'processing', progress: 0 })
       try {
         const bitmap = await createImageBitmap(page.source)
+        const needDetect = !page.quad || !page.srcWidth || !page.srcHeight
         const analyzed = await request({
           type: 'analyze',
           sourceId,
           bitmap,
           rotation,
-          detect: true,
+          detect: needDetect,
           previewSize: 0,
         })
-        const rendered = await request(
-          {
-            type: 'render',
+        const nextQuad =
+          !needDetect && page.quad
+            ? rotateQuad90(page.quad, page.srcWidth, page.srcHeight, delta)
+            : analyzed.quad
+
+        const [rendered, thumbsRes] = await Promise.all([
+          request(
+            {
+              type: 'render',
+              sourceId,
+              quad: nextQuad,
+              filter: page.filter,
+              params: page.params,
+              maxSize: settings.renderSize,
+            },
+            (_stage, progress) => updatePage(pageId, { progress }),
+          ),
+          request({
+            type: 'thumbs',
             sourceId,
-            quad: analyzed.quad,
-            filter: page.filter,
-            params: page.params,
-            maxSize: settings.renderSize,
-          },
-          (_stage, progress) => updatePage(pageId, { progress }),
-        )
+            quad: nextQuad,
+            maxSize: 170,
+          }),
+        ])
         updatePage(pageId, {
           status: 'ready',
           progress: 1,
           rotation,
-          quad: analyzed.quad,
+          srcWidth: analyzed.width,
+          srcHeight: analyzed.height,
+          quad: nextQuad,
           master: rendered.blob,
+          rawPreview: rendered.rawPreview,
           thumb: rendered.thumb,
+          filterThumbs: thumbsRes.thumbs,
           width: rendered.width,
           height: rendered.height,
         })
@@ -342,6 +625,8 @@ export function useScanner(): Scanner {
     },
     [release, request, settings.renderSize, updatePage],
   )
+
+  // ---------- 导出标准 A4 PDF ----------
 
   const exportPagesPdf = useCallback(
     async (options: PdfOptions, format: 'jpeg' | 'png', jpegQuality: number) => {
@@ -365,7 +650,7 @@ export function useScanner(): Scanner {
           },
         )
         downloadBlob(res.blob, `${sanitizeFilename(docNameRef.current, 'scan')}.pdf`)
-        toast(`已导出 ${ready.length} 页 PDF`, 'success')
+        toast(`已导出 ${ready.length} 页 A4 PDF`, 'success')
         return true
       } catch (err) {
         toast(err instanceof Error ? err.message : String(err), 'destructive')
@@ -377,7 +662,55 @@ export function useScanner(): Scanner {
     [request, toast],
   )
 
-  // ---------- 编辑器 ----------
+  const quickExportA4Pdf = useCallback(async (): Promise<ExportResult | null> => {
+    const ready = pagesRef.current.filter((p) => p.status === 'ready' && p.master)
+    if (ready.length === 0) {
+      toast('图片正在处理中，请稍候', 'destructive')
+      return null
+    }
+    setExportState({ stage: 'pdf', progress: 0.05 })
+    try {
+      const filename = `${sanitizeFilename(docNameRef.current, '扫描文档')}.pdf`
+      const res = await request(
+        {
+          type: 'pdf',
+          pages: ready.map((p) => ({ blob: p.master!, width: p.width, height: p.height })),
+          options: {
+            pageSize: 'a4',
+            orientation: 'auto',
+            margin: 12,
+            title: docNameRef.current || '扫描文档',
+          },
+          format: 'jpeg',
+          jpegQuality: 0.9,
+        },
+        (stage, progress) => {
+          if (mountedRef.current) setExportState({ stage, progress })
+        },
+      )
+      downloadBlob(res.blob, filename)
+      return { blob: res.blob, filename, pageCount: ready.length }
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), 'destructive')
+      return null
+    } finally {
+      if (mountedRef.current) setExportState(null)
+    }
+  }, [request, toast])
+
+  const redownloadExport = useCallback((res: ExportResult) => {
+    downloadBlob(res.blob, res.filename)
+  }, [])
+
+  const resetAll = useCallback(() => {
+    queueRef.current = []
+    pagesRef.current = []
+    setPages([])
+    setSelectedId(null)
+    setDocName(defaultDocTitle())
+  }, [])
+
+  // ---------- 四角裁剪编辑器（带放大镜） ----------
 
   const runPreview = useCallback(async () => {
     const ed = editorRef.current
@@ -425,8 +758,8 @@ export function useScanner(): Scanner {
         sourceId,
         source: page.source,
         rotation: page.rotation,
-        srcWidth: 0,
-        srcHeight: 0,
+        srcWidth: page.srcWidth,
+        srcHeight: page.srcHeight,
         preview: page.thumb ?? page.source,
         previewWidth: 0,
         previewHeight: 0,
@@ -462,13 +795,12 @@ export function useScanner(): Scanner {
           previewHeight: analyzed.previewHeight,
           loading: false,
         })
-        schedulePreview()
       } catch (err) {
         patchEditor({ loading: false })
         toast(err instanceof Error ? err.message : String(err), 'destructive')
       }
     },
-    [patchEditor, release, request, schedulePreview, toast],
+    [patchEditor, release, request, toast],
   )
 
   const cancelEditor = useCallback(() => {
@@ -479,8 +811,6 @@ export function useScanner(): Scanner {
     if (mountedRef.current) setEditor(null)
   }, [release])
 
-  // ---------- 页面操作 ----------
-
   const removePage = useCallback(
     (id: string) => {
       queueRef.current = queueRef.current.filter((q) => q !== id)
@@ -489,6 +819,7 @@ export function useScanner(): Scanner {
         const idx = list.findIndex((p) => p.id === id)
         if (idx < 0) return list
         const next = list.filter((p) => p.id !== id)
+        pagesRef.current = next
         setSelectedId((cur) =>
           cur === id ? (next[Math.min(idx, next.length - 1)]?.id ?? null) : cur,
         )
@@ -505,6 +836,7 @@ export function useScanner(): Scanner {
       if (idx < 0 || target < 0 || target >= list.length) return list
       const next = list.slice()
       ;[next[idx], next[target]] = [next[target]!, next[idx]!]
+      pagesRef.current = next
       return next
     })
   }, [])
@@ -518,13 +850,15 @@ export function useScanner(): Scanner {
       const next = list.slice()
       const [moved] = next.splice(from, 1)
       next.splice(to, 0, moved!)
+      pagesRef.current = next
       return next
     })
   }, [])
 
   const exportImage = useCallback((page: PageItem) => {
     if (!page.master) return
-    downloadBlob(page.master, `${sanitizeFilename(page.name, 'page')}.png`)
+    const ext = page.master.type === 'image/jpeg' ? 'jpg' : 'png'
+    downloadBlob(page.master, `${sanitizeFilename(page.name, 'scan')}.${ext}`)
   }, [])
 
   const retryPage = useCallback(
@@ -539,10 +873,24 @@ export function useScanner(): Scanner {
   const setQuad = useCallback(
     (quad: Quad) => {
       patchEditor({ quad })
-      schedulePreview()
     },
-    [patchEditor, schedulePreview],
+    [patchEditor],
   )
+
+  const setFullQuad = useCallback(() => {
+    const ed = editorRef.current
+    if (!ed || !ed.srcWidth || !ed.srcHeight) return
+    const padX = Math.round(ed.srcWidth * 0.01)
+    const padY = Math.round(ed.srcHeight * 0.01)
+    patchEditor({
+      quad: [
+        { x: padX, y: padY },
+        { x: ed.srcWidth - 1 - padX, y: padY },
+        { x: ed.srcWidth - 1 - padX, y: ed.srcHeight - 1 - padY },
+        { x: padX, y: ed.srcHeight - 1 - padY },
+      ],
+    })
+  }, [patchEditor])
 
   const setFilter = useCallback(
     (filter: FilterId) => {
@@ -570,12 +918,11 @@ export function useScanner(): Scanner {
       const res = await request({ type: 'detect', sourceId: ed.sourceId })
       if (editorRef.current?.sourceId !== ed.sourceId) return
       patchEditor({ quad: res.quad, loading: false })
-      schedulePreview()
     } catch (err) {
       patchEditor({ loading: false })
       toast(err instanceof Error ? err.message : String(err), 'destructive')
     }
-  }, [patchEditor, request, schedulePreview, toast])
+  }, [patchEditor, request, toast])
 
   const rotate = useCallback(
     async (delta: 90 | -90 | 180) => {
@@ -604,13 +951,12 @@ export function useScanner(): Scanner {
           quad: analyzed.quad,
           loading: false,
         })
-        schedulePreview()
       } catch (err) {
         patchEditor({ loading: false })
         toast(err instanceof Error ? err.message : String(err), 'destructive')
       }
     },
-    [patchEditor, request, schedulePreview, toast],
+    [patchEditor, request, toast],
   )
 
   const saveEditor = useCallback(async () => {
@@ -618,19 +964,31 @@ export function useScanner(): Scanner {
     if (!ed || ed.saving || ed.loading) return
     patchEditor({ saving: true })
     try {
-      const rendered = await request({
-        type: 'render',
-        sourceId: ed.sourceId,
-        quad: ed.quad,
-        filter: ed.filter,
-        params: ed.params,
-        maxSize: settings.renderSize,
-      })
+      const [rendered, thumbsRes] = await Promise.all([
+        request({
+          type: 'render',
+          sourceId: ed.sourceId,
+          quad: ed.quad,
+          filter: ed.filter,
+          params: ed.params,
+          maxSize: settings.renderSize,
+        }),
+        request({
+          type: 'thumbs',
+          sourceId: ed.sourceId,
+          quad: ed.quad,
+          maxSize: 170,
+        }),
+      ])
       updatePage(ed.pageId, {
         status: 'ready',
         progress: 1,
+        srcWidth: ed.srcWidth,
+        srcHeight: ed.srcHeight,
         master: rendered.blob,
+        rawPreview: rendered.rawPreview,
         thumb: rendered.thumb,
+        filterThumbs: thumbsRes.thumbs,
         width: rendered.width,
         height: rendered.height,
         quad: ed.quad,
@@ -648,8 +1006,6 @@ export function useScanner(): Scanner {
     }
   }, [patchEditor, release, request, settings.renderSize, toast, updatePage])
 
-  // ---------- 导出 ----------
-
   const readyCount = pages.filter((p) => p.status === 'ready').length
 
   return useMemo<Scanner>(
@@ -664,7 +1020,12 @@ export function useScanner(): Scanner {
       settings,
       setSettings,
       readyCount,
+      warmupModel,
+      detectLiveFrame,
+      captureShot,
       importFiles,
+      applyPageFilter,
+      applyPageParams,
       removePage,
       movePage,
       reorderPages,
@@ -673,6 +1034,7 @@ export function useScanner(): Scanner {
       openEditor,
       cancelEditor,
       setQuad,
+      setFullQuad,
       setFilter,
       setParams,
       redetect,
@@ -680,6 +1042,9 @@ export function useScanner(): Scanner {
       rotatePage,
       saveEditor,
       exportPagesPdf,
+      quickExportA4Pdf,
+      redownloadExport,
+      resetAll,
     }),
     [
       pages,
@@ -690,7 +1055,12 @@ export function useScanner(): Scanner {
       settings,
       setSettings,
       readyCount,
+      warmupModel,
+      detectLiveFrame,
+      captureShot,
       importFiles,
+      applyPageFilter,
+      applyPageParams,
       removePage,
       movePage,
       reorderPages,
@@ -699,6 +1069,7 @@ export function useScanner(): Scanner {
       openEditor,
       cancelEditor,
       setQuad,
+      setFullQuad,
       setFilter,
       setParams,
       redetect,
@@ -706,6 +1077,9 @@ export function useScanner(): Scanner {
       rotatePage,
       saveEditor,
       exportPagesPdf,
+      quickExportA4Pdf,
+      redownloadExport,
+      resetAll,
     ],
   )
 }

@@ -65,7 +65,12 @@ export function useScanWorker() {
         }
         const id = ++seq.current
         pending.current.set(id, { resolve: resolve as Pending['resolve'], reject, onProgress })
-        worker.postMessage({ ...msg, id })
+        const payload = { ...msg, id }
+        if ('bitmap' in msg && msg.bitmap instanceof ImageBitmap) {
+          worker.postMessage(payload, [msg.bitmap])
+        } else {
+          worker.postMessage(payload)
+        }
       }),
     [],
   )

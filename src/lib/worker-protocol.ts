@@ -4,6 +4,12 @@ import type { Quad } from '@/lib/scan/types'
 
 /** 主线程 → Worker 的请求；带 id 的请求会收到同 id 的 done / error 回包 */
 export type WorkerRequest =
+  | { id: number; type: 'warmup' }
+  | {
+      id: number
+      type: 'live-detect'
+      bitmap: ImageBitmap
+    }
   | {
       id: number
       type: 'analyze'
@@ -24,6 +30,13 @@ export type WorkerRequest =
       filter: FilterId
       params: ScanParams
       maxSize: number
+    }
+  | {
+      id: number
+      type: 'thumbs'
+      sourceId: string
+      quad: Quad | null
+      maxSize?: number
     }
   | {
       id: number
@@ -51,6 +64,15 @@ export interface PdfPageBlob {
 }
 
 export type WorkerResponse =
+  | { id: number; type: 'done'; kind: 'warmup'; ready: boolean }
+  | {
+      id: number
+      type: 'done'
+      kind: 'live-detect'
+      /** 归一化到 0..1 的四角坐标（左上、右上、右下、左下） */
+      normQuad: Quad | null
+      byModel: boolean
+    }
   | {
       id: number
       type: 'done'
@@ -74,9 +96,16 @@ export type WorkerResponse =
   | {
       id: number
       type: 'done'
+      kind: 'thumbs'
+      thumbs: Record<FilterId, Blob>
+    }
+  | {
+      id: number
+      type: 'done'
       kind: 'render'
       blob: Blob
       thumb: Blob
+      rawPreview: Blob
       width: number
       height: number
     }
